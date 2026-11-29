@@ -90,7 +90,7 @@ make help       # R, Julia, JavaScript, docs and sync checks
 
 ## License
 
-MIT. See [`LICENSE`](LICENSE).
+BSD 3-Clause. See [`LICENSE`](LICENSE).
 
 <div align="center">
   <br>

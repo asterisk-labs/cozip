@@ -67,4 +67,4 @@ See [SPEC.md](https://github.com/asterisk-labs/cozip/blob/main/SPEC.md) for the 
 
 ## License
 
-MIT. See [LICENSE](../LICENSE).
+BSD 3-Clause. See [LICENSE](../LICENSE).

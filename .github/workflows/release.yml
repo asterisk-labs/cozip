@@ -226,6 +226,8 @@ jobs:
           cp install/include/version.h               staged/
           cp LICENSE   staged/
           cp core/karu/LICENSE staged/karu-LICENSE
+          cp core/libzip/LICENSE staged/libzip-LICENSE
+          cp core/zlib/LICENSE staged/zlib-LICENSE
           cp "$VCPKG_INSTALLED_DIR/${{ matrix.triplet }}/share/curl/copyright"    staged/curl-LICENSE
           cp "$VCPKG_INSTALLED_DIR/${{ matrix.triplet }}/share/openssl/copyright" staged/openssl-LICENSE
           cp README.md staged/
@@ -239,6 +241,8 @@ jobs:
           Copy-Item install\include\version.h    staged\
           Copy-Item LICENSE                      staged\
           Copy-Item core\karu\LICENSE            staged\karu-LICENSE
+          Copy-Item core\libzip\LICENSE          staged\libzip-LICENSE
+          Copy-Item core\zlib\LICENSE            staged\zlib-LICENSE
           Copy-Item "$env:VCPKG_INSTALLED_DIR\${{ matrix.triplet }}\share\curl\copyright"    staged\curl-LICENSE
           Copy-Item "$env:VCPKG_INSTALLED_DIR\${{ matrix.triplet }}\share\openssl\copyright" staged\openssl-LICENSE
           Copy-Item README.md                    staged\

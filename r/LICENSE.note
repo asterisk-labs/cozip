@@ -4,7 +4,7 @@ This package vendors source code from three upstream projects, compiled
 into the package's shared library. Each component retains its
 original license, reproduced verbatim below.
 
-The cozip package itself is MIT-licensed; see file LICENSE.
+The cozip package itself is BSD-3-Clause licensed; see file LICENSE.
 
 1. libzip 1.11.4
 

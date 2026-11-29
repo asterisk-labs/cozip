@@ -4,7 +4,7 @@ For changes inside `github.com/asterisk-labs/cozip`. Sources: `Makefile`,
 `core/CMakeLists.txt`, `.github/workflows/release.yml`, `.github/dependabot.yml`,
 `.pre-commit-config.yaml`, `CHANGELOG`, `julia/UP`, `python/pyproject.toml`,
 `python/hatch_build.py`, `r/configure`, `r/src/Makevars.in`, the test suites. Commands
-were run on macOS arm64 with the 2026.11.23 tree.
+were run on macOS arm64 with the 2026.11.29 tree.
 
 ## Contents
 

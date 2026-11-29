@@ -4,7 +4,7 @@ The public header is `core/cozip.h`; the writer is `core/cozip.c`, linked static
 against the vendored libzip 1.11.4 and zlib 1.3.1, and the Flat reader is
 `core/cozip_read.c`, which fetches bytes through the vendored karu 0.4.0 (C++23, libcurl,
 OpenSSL). The examples below compiled with `-std=c11 -Wall -Wextra` and ran against a
-2026.11.23 build on macOS arm64.
+2026.11.29 build on macOS arm64.
 
 ## Contents
 
@@ -46,7 +46,7 @@ ctest --test-dir core/build-tests --output-on-failure
   tree exports the same target through `cozipConfig.cmake`.
 - GitHub releases carry `libcozip-<version>-<platform>.tar.gz` (plus a `.zip` for Windows)
   with `include/cozip.h`, `include/version.h`, and `lib/cozip.{so,dylib}` or
-  `bin/cozip.dll`, and `karu-LICENSE`, `curl-LICENSE` and `openssl-LICENSE`. Platforms:
+  `bin/cozip.dll`, and `karu-LICENSE`, `libzip-LICENSE`, `zlib-LICENSE`, `curl-LICENSE` and `openssl-LICENSE`. Platforms:
   `linux-x86_64`, `linux-aarch64` (manylinux 2.28), `macos-aarch64`, `macos-x86_64`,
   `windows-x86_64`; releases up to 2026.9.27 shipped one `macos-universal` archive instead.
   Release builds link libcurl and OpenSSL statically from vcpkg, and the Windows DLL also

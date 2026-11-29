@@ -1,6 +1,6 @@
 {
   "name": "@asterisk-labs/cozip",
-  "version": "2026.11.23",
+  "version": "2026.11.29",
   "description": "Pure-JS reader for Cloud-Optimized ZIP (cozip) archives over HTTP.",
   "type": "module",
   "exports": {
@@ -29,5 +29,5 @@
   },
   "homepage": "https://github.com/asterisk-labs/cozip/tree/main/javascript#readme",
   "bugs": "https://github.com/asterisk-labs/cozip/issues",
-  "license": "MIT"
+  "license": "BSD-3-Clause"
 }
