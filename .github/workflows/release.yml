@@ -18,6 +18,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Vendored Karu must be the latest release
+        run: python3 tools/check_dependencies.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
       - id: v
         name: Tag must equal VERSION
         run: |

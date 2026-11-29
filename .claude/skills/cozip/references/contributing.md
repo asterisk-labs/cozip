@@ -235,7 +235,8 @@ as is. Observed release sequence:
    release, and its compare link at the bottom.
 3. Run the suites above. Commit as `prepare the <version> release`, tag `v<version>`, push
    `main` and the tag.
-4. `release.yml` checks that the tag equals `VERSION` and runs `make check`; builds and
+4. `release.yml` runs `tools/check_dependencies.py`, which fails unless `core/karu` is
+   the latest Karu release on GitHub, then checks that the tag equals `VERSION` and runs `make check`; builds and
    tests libcozip on Linux x86-64 and aarch64 (manylinux 2.28), macOS aarch64 and x86-64
    (one library and one wheel per architecture, no universal build) and Windows x86-64,
    with libcurl and OpenSSL linked statically from vcpkg (`core/vcpkg.json`,

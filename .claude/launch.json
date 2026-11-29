@@ -1,0 +1,77 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "taco-site",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8781",
+        "--directory",
+        "/Users/csaybar/Documents/asterisk/projects/taco/_site"
+      ],
+      "port": 8781
+    },
+    {
+      "name": "taco-docs",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8780",
+        "--directory",
+        "/Users/csaybar/Documents/asterisk/projects/taco/docs"
+      ],
+      "port": 8780
+    },
+    {
+      "name": "cozip-docs",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8770",
+        "--directory",
+        "/Users/csaybar/Documents/asterisk/projects/cozip/docs"
+      ],
+      "port": 8770
+    },
+    {
+      "name": "rumi-docs",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8771",
+        "--directory",
+        "/Users/csaybar/Documents/asterisk/projects/rumi/docs"
+      ],
+      "port": 8771
+    },
+    {
+      "name": "karu-docs",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8772",
+        "--directory",
+        "/Users/csaybar/Documents/asterisk/projects/karu/docs"
+      ],
+      "port": 8772
+    },
+    {
+      "name": "geozl-docs",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8773",
+        "--directory",
+        "/Users/csaybar/Documents/asterisk/projects/geozl/docs"
+      ],
+      "port": 8773
+    }
+  ]
+}
