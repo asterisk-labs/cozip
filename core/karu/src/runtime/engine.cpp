@@ -1,6 +1,8 @@
 #include "engine.hpp"
 
 #include "../backends/contract.hpp"
+#include "../backends/credentials.hpp"
+#include "../backends/s3_signing.hpp"
 #include "../error.hpp"
 #include "../platform.hpp"
 #include "../text.hpp"
@@ -155,6 +157,16 @@ bool same_version(const transport::RangeReply& left, const transport::RangeReply
            (left.etag.empty() || right.etag.empty() || left.etag == right.etag);
 }
 
+void add_range_stats(transport::RangeStats& destination,
+                     const transport::RangeStats& source) noexcept {
+    destination.received_bytes += source.received_bytes;
+    destination.retries += source.retries;
+    destination.throttled += source.throttled;
+    destination.new_connections += source.new_connections;
+    destination.resumed += source.resumed;
+    destination.credential_refreshes += source.credential_refreshes;
+}
+
 } // namespace
 
 Engine::Engine(ConfigSnapshot config)
@@ -177,6 +189,8 @@ Engine::Engine(ConfigSnapshot config)
     }
     require_shared_data(share_.get(), CURL_LOCK_DATA_DNS);
     require_shared_data(share_.get(), CURL_LOCK_DATA_SSL_SESSION);
+    // Check the bundle file before starting I/O threads.
+    static_cast<void>(backends::running_curl_ca_support());
     size_pool_.reserve(static_cast<std::size_t>(options_.concurrency));
 
     // Split the client-wide limit, with at least one transfer slot per loop.
@@ -235,6 +249,7 @@ Engine::~Engine() {
 }
 
 void Engine::stop_workers() noexcept {
+    resolver_.stop();
     {
         // Publish shutdown while holding the mutex used by file workers for
         // their wait predicate. Without this pairing, a notify can land
@@ -317,14 +332,13 @@ std::unique_ptr<BatchCore> Engine::submit(std::span<const Request> requests,
     notify(file_cv_, files, kFileWorkers);
     notify(credential_cv_, lookups, kCredentialWorkers);
     if (!ready.empty()) {
-        const std::size_t count = ready.size();
         {
             std::lock_guard lock(http_mutex_);
             for (auto& transfer : ready)
                 http_queue_.push_back(std::move(transfer));
             http_backlog_.store(http_queue_.size(), std::memory_order_seq_cst);
         }
-        wake_idle_loops(count);
+        wake_for_backlog();
     }
     return batch;
 }
@@ -336,17 +350,35 @@ void Engine::wake_loops() noexcept {
     }
 }
 
-void Engine::wake_idle_loops(std::size_t count) noexcept {
-    // Prefer the lowest idle loop to reuse connections for serial reads.
-    // Clear its bit first so concurrent producers choose different loops.
+void Engine::publish_occupied(IoLoop& loop) noexcept {
+    loop.occupied.store(loop.active.size() + loop.pending.size() + loop.resolving.size(),
+                        std::memory_order_seq_cst);
+}
+
+void Engine::wake_for_backlog(const IoLoop* except) noexcept {
+    // Wake the first loop with room. A full loop wakes the next one.
+    for (auto& loop : loops_) {
+        if (loop.get() == except || loop->occupied.load(std::memory_order_seq_cst) >= loop->limit) {
+            continue;
+        }
+        idle_loops_.fetch_and(~loop->bit, std::memory_order_seq_cst);
+        curl_multi_wakeup(loop->multi.get());
+        return;
+    }
+    // Counts can lag behind the loops.
+    wake_idle_loop();
+}
+
+void Engine::wake_idle_loop() noexcept {
+    // Clear the bit first so concurrent producers choose different loops.
     std::uint64_t idle = idle_loops_.load(std::memory_order_seq_cst);
-    while (count > 0 && idle != 0) {
+    while (idle != 0) {
         const int index = std::countr_zero(idle);
         const std::uint64_t bit = std::uint64_t{1} << index;
         idle &= ~bit;
         if ((idle_loops_.fetch_and(~bit, std::memory_order_seq_cst) & bit) != 0) {
             curl_multi_wakeup(loops_[static_cast<std::size_t>(index)]->multi.get());
-            --count;
+            return;
         }
     }
 }
@@ -361,18 +393,34 @@ void Engine::queue_http(std::unique_ptr<Transfer> transfer) {
         http_queue_.push_back(std::move(transfer));
         http_backlog_.store(http_queue_.size(), std::memory_order_seq_cst);
     }
-    wake_idle_loops(1);
+    wake_for_backlog();
 }
 
 void Engine::take_http(IoLoop& loop) {
     if (http_backlog_.load(std::memory_order_acquire) == 0)
         return;
-    std::lock_guard lock(http_mutex_);
-    while (loop.active.size() + loop.pending.size() < loop.limit && !http_queue_.empty()) {
-        loop.pending.push_back(std::move(http_queue_.front()));
-        http_queue_.pop_front();
+    // Let a lower loop with room take the queue first.
+    for (const auto& lower : loops_) {
+        if (lower.get() == &loop)
+            break;
+        if (lower->occupied.load(std::memory_order_seq_cst) < lower->limit)
+            return;
     }
-    http_backlog_.store(http_queue_.size(), std::memory_order_seq_cst);
+    std::size_t left = 0;
+    {
+        std::lock_guard lock(http_mutex_);
+        while (loop.active.size() + loop.pending.size() + loop.resolving.size() < loop.limit &&
+               !http_queue_.empty()) {
+            loop.pending.push_back(std::move(http_queue_.front()));
+            http_queue_.pop_front();
+        }
+        left = http_queue_.size();
+        http_backlog_.store(left, std::memory_order_seq_cst);
+    }
+    publish_occupied(loop);
+    // Wake another loop if transfers remain.
+    if (left > 0)
+        wake_for_backlog(&loop);
 }
 
 void Engine::recycle_handle(IoLoop& loop, Transfer& transfer) noexcept {
@@ -430,54 +478,79 @@ void Engine::finish_transfer(std::unique_ptr<Transfer> transfer, karu_status sta
     batch->transfer_finished();
 }
 
-void Engine::start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer) {
+void Engine::start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer, bool prepared) {
     try {
-        transfer->deadline.start(options_.request_timeout_seconds);
-        if (transfer->deadline.expired()) {
-            const std::string detail = timeout_detail(*transfer);
-            finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
-            return;
-        }
-        if (!transport::ensure_sink(*transfer)) {
-            finish_transfer(std::move(transfer), KARU_ERR_NOMEM,
-                            "out of memory allocating a coalesced transfer buffer");
-            return;
+        if (prepared) {
+            if (transfer->deadline.expired()) {
+                const std::string detail = timeout_detail(*transfer);
+                finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
+                return;
+            }
+        } else {
+            transfer->deadline.start(options_.request_timeout_seconds);
+            if (transfer->deadline.expired()) {
+                const std::string detail = timeout_detail(*transfer);
+                finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
+                return;
+            }
+            if (!transport::ensure_sink(*transfer)) {
+                finish_transfer(std::move(transfer), KARU_ERR_NOMEM,
+                                "out of memory allocating a coalesced transfer buffer");
+                return;
+            }
+
+            if (transfer->region_hint.empty())
+                transfer->region_hint = request_builder_.known_region(*transfer->locator);
+            const bool cloud =
+                backends::cloud_provider(transfer->locator->resolved.backend) != nullptr;
+            if (cloud && !transfer->credentials_ready) {
+                finish_transfer(std::move(transfer), KARU_ERR_INVALID,
+                                "internal error: cloud request has no resolved credentials");
+                return;
+            }
+            const std::uint64_t first = transfer->offset + transfer->resumed;
+            const std::uint64_t length = transfer->length - transfer->resumed;
+            const std::string_view pin = transport::version_pin(*transfer);
+            auto request =
+                cloud ? request_builder_.materialize(*transfer->locator, transfer->credentials,
+                                                     first, length, transfer->region_hint, pin)
+                      : request_builder_.prepare(*transfer->locator, first, length,
+                                                 transfer->region_hint, pin);
+            if (!request) {
+                finish_transfer(std::move(transfer), request.error().status,
+                                std::move(request.error().message));
+                return;
+            }
+            if (transfer->deadline.expired()) {
+                const std::string detail = timeout_detail(*transfer);
+                finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
+                return;
+            }
+            transfer->request_url = std::move(request->url);
+            transfer->request_range = std::move(request->range);
+            transfer->request_headers = std::move(request->headers);
+            transfer->http = std::make_unique<HttpRequestOptions>(std::move(request->http));
+            if (!request->routing_region.empty())
+                transfer->region_hint = std::move(request->routing_region);
         }
 
-        if (transfer->region_hint.empty()) {
-            transfer->region_hint =
-                transfer->batch->region_hint(transfer->locator->resolved.canonical_uri);
-        }
-        const bool cloud = backends::cloud_provider(transfer->locator->resolved.backend) != nullptr;
-        if (cloud && !transfer->credentials_ready) {
-            finish_transfer(std::move(transfer), KARU_ERR_INVALID,
-                            "internal error: cloud request has no resolved credentials");
+        // Wait for the host's first lookup; see HostResolver.
+        HostResolver::Entry target;
+        if (transfer->http->proxy.empty())
+            target = resolver_.entry(transfer->request_url);
+        if (target.waiting) {
+            loop.resolving.push_back(std::move(transfer));
             return;
         }
-        const std::uint64_t first = transfer->offset + transfer->resumed;
-        const std::uint64_t length = transfer->length - transfer->resumed;
-        const std::string_view pin = transport::version_pin(*transfer);
-        auto request = cloud
-                           ? request_builder_.materialize(*transfer->locator, transfer->credentials,
-                                                          first, length, transfer->region_hint, pin)
-                           : request_builder_.prepare(*transfer->locator, first, length,
-                                                      transfer->region_hint, pin);
-        if (!request) {
-            finish_transfer(std::move(transfer), request.error().status,
-                            std::move(request.error().message));
-            return;
+        transfer->resolve.reset();
+        if (!target.resolve.empty()) {
+            transfer->resolve.reset(curl_slist_append(nullptr, target.resolve.c_str()));
+            if (!transfer->resolve) {
+                finish_transfer(std::move(transfer), KARU_ERR_NOMEM,
+                                "out of memory preparing request");
+                return;
+            }
         }
-        if (transfer->deadline.expired()) {
-            const std::string detail = timeout_detail(*transfer);
-            finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
-            return;
-        }
-        transfer->request_url = std::move(request->url);
-        transfer->request_range = std::move(request->range);
-        transfer->request_headers = std::move(request->headers);
-        transfer->http = std::make_unique<HttpRequestOptions>(std::move(request->http));
-        if (!request->routing_region.empty())
-            transfer->region_hint = std::move(request->routing_region);
 
         if (loop.easy_pool.empty()) {
             transfer->easy.reset(curl_easy_init());
@@ -554,6 +627,16 @@ void Engine::discard_cancelled_http(IoLoop& loop) {
         discard_transfer(std::move(transfer));
     }
 
+    for (auto iterator = loop.resolving.begin(); iterator != loop.resolving.end();) {
+        if (!(*iterator)->batch->is_cancelled()) {
+            ++iterator;
+            continue;
+        }
+        auto transfer = std::move(*iterator);
+        iterator = loop.resolving.erase(iterator);
+        discard_transfer(std::move(transfer));
+    }
+
     for (auto iterator = loop.retries.begin(); iterator != loop.retries.end();) {
         if (!iterator->transfer->batch->is_cancelled()) {
             ++iterator;
@@ -595,7 +678,18 @@ void Engine::io_loop(IoLoop& loop) {
             iterator = loop.retries.erase(iterator);
         }
 
-        while (loop.active.size() < loop.limit && !loop.pending.empty()) {
+        if (!loop.resolving.empty()) {
+            std::deque<std::unique_ptr<Transfer>> waiting;
+            waiting.swap(loop.resolving);
+            for (auto& transfer : waiting) {
+                if (transfer->batch->is_cancelled())
+                    discard_transfer(std::move(transfer));
+                else
+                    start_transfer(loop, std::move(transfer), true);
+            }
+        }
+
+        while (loop.active.size() + loop.resolving.size() < loop.limit && !loop.pending.empty()) {
             auto transfer = std::move(loop.pending.front());
             loop.pending.pop_front();
             if (transfer->batch->is_cancelled()) {
@@ -630,6 +724,8 @@ void Engine::io_loop(IoLoop& loop) {
                 continue;
             curl_multi_remove_handle(multi, easy);
             std::unique_ptr<Transfer> transfer = std::move(node.mapped());
+            // Publish the free slot before delivering the completion.
+            publish_occupied(loop);
 
             if (transfer->http_status == 0) {
                 curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &transfer->http_status);
@@ -662,13 +758,13 @@ void Engine::io_loop(IoLoop& loop) {
                 transfer->response_region = transport::detail::s3_region(std::string_view(
                     transfer->http_buffers->error_body.data(), transfer->error_body_size));
             }
-            if (!transfer->region_retried && !transfer->response_region.empty() &&
+            if (!transfer->region_retried &&
+                backends::valid_aws_region(transfer->response_region) &&
                 transfer->response_region != transfer->region_hint &&
                 transfer->locator->resolved.backend == Backend::S3) {
                 // The region is part of SigV4, so rebuild and sign the request.
                 transfer->region_hint = transfer->response_region;
-                transfer->batch->remember_region(transfer->locator->resolved.canonical_uri,
-                                                 transfer->response_region);
+                request_builder_.remember_region(*transfer->locator, transfer->response_region);
                 transfer->region_retried = true;
                 recycle_handle(loop, *transfer);
                 loop.pending.push_front(std::move(transfer));
@@ -724,8 +820,14 @@ void Engine::io_loop(IoLoop& loop) {
             finish_transfer(std::move(transfer), failed.status, std::move(failed.detail));
         }
 
+        publish_occupied(loop);
+        // Redirect queued work if the count was stale.
+        if (loop.occupied.load(std::memory_order_relaxed) >= loop.limit &&
+            http_backlog_.load(std::memory_order_seq_cst) != 0) {
+            wake_for_backlog(&loop);
+        }
         // Skip polling when queued work can start now.
-        const bool room = loop.active.size() < loop.limit;
+        const bool room = loop.active.size() + loop.resolving.size() < loop.limit;
         int timeout_ms = 50;
         if (room && (!loop.pending.empty() || http_backlog_.load(std::memory_order_acquire) != 0)) {
             timeout_ms = 0;
@@ -742,6 +844,9 @@ void Engine::io_loop(IoLoop& loop) {
         } else if (running == 0 && loop.pending.empty()) {
             timeout_ms = 200;
         }
+        // Recheck waiting transfers, in case a lookup never answers.
+        if (!loop.resolving.empty())
+            timeout_ms = std::min(timeout_ms, 20);
         // Publish the idle bit before checking the queue. With seq_cst on
         // both sides, either the producer sees the bit and wakes us, or we
         // see its queued work before polling.
@@ -767,6 +872,10 @@ void Engine::io_loop(IoLoop& loop) {
         discard_transfer(std::move(transfer));
     }
     loop.pending.clear();
+    for (auto& transfer : loop.resolving) {
+        discard_transfer(std::move(transfer));
+    }
+    loop.resolving.clear();
     for (Retry& retry : loop.retries) {
         discard_transfer(std::move(retry.transfer));
     }
@@ -989,13 +1098,19 @@ karu_status Engine::object_info(const Locator& locator, std::uint64_t& size, std
 }
 
 karu_status Engine::read_ends(const Locator& locator, std::span<std::byte> head,
-                              std::span<std::byte> tail, std::uint64_t& size, std::string& etag) {
+                              std::span<std::byte> tail, std::uint64_t& size, std::string& etag,
+                              transport::RangeStats* stats) {
     using transport::ByteRange;
     using Reply = std::expected<transport::RangeReply, transport::Failure>;
     const Resolved& resolved = locator.resolved;
     etag.clear();
-    if (resolved.backend == Backend::File)
-        return read_file_ends(resolved, head, tail, size);
+    if (resolved.backend == Backend::File) {
+        const karu_status status = read_file_ends(resolved, head, tail, size);
+        if (status == KARU_OK && stats != nullptr) {
+            stats->received_bytes += at_most(head.size(), size) + at_most(tail.size(), size);
+        }
+        return status;
+    }
     if (head.empty() && tail.empty())
         return object_info(locator, size, etag);
 
@@ -1045,6 +1160,10 @@ karu_status Engine::read_ends(const Locator& locator, std::span<std::byte> head,
         return fail(head_reply.error());
     if (!tail_reply)
         return fail(tail_reply.error());
+    if (stats != nullptr) {
+        add_range_stats(*stats, head_reply->stats);
+        add_range_stats(*stats, tail_reply->stats);
+    }
     const bool head_sent = !head_part.empty();
     const bool tail_sent = !tail_part.empty();
     if (head_sent && tail_sent && !same_version(*head_reply, *tail_reply))

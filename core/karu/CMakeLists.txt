@@ -27,6 +27,7 @@ set(KARU_CORE_SOURCES
     src/config.cpp
     src/uri.cpp
     src/error.cpp
+    src/download.cpp
     src/credential_cache.cpp
     src/request_builder.cpp
     src/runtime/batch.cpp
@@ -34,6 +35,7 @@ set(KARU_CORE_SOURCES
     src/runtime/transport.cpp
     src/runtime/http_response.cpp
     src/runtime/engine.cpp
+    src/runtime/resolver.cpp
     src/karu.cpp
 )
 

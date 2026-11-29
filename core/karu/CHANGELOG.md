@@ -4,6 +4,37 @@ Notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-29
+
+### Changed
+
+- Karu is now licensed under the BSD 3-Clause License. Earlier releases remain
+  under the MIT License.
+
+## [0.5.0] - 2026-11-21
+
+### Added
+
+- Parallel file downloads with `karu_client_download` and `Client::download`.
+
+### Changed
+
+- OpenSSL uses the hashed system CA directory when available. An explicit CA
+  bundle takes precedence; set `KARU_HTTP_CA_PATH` to use a directory too.
+
+### Fixed
+
+- Reduce DNS queries and certificate loading during concurrent HTTPS reads.
+  DNS lookups run off the I/O threads and cached addresses expire after a minute.
+- Reuse a bucket's reported S3 region across reads and size probes on one client.
+  Without `AWS_REGION`, later batches could repeat a request to the wrong region.
+- Ignore malformed S3 response regions instead of returning `KARU_ERR_CONFIG`.
+- Keep credential helper pipes from being inherited by other helpers. On macOS a
+  helper now inherits only stdin and stderr.
+- Run credential helpers correctly when the process has stdout closed.
+- Assign HTTP transfers to I/O threads in index order so serial batches can reuse
+  open connections.
+
 ## [0.4.0] - 2026-09-27
 
 ### Added
@@ -132,7 +163,9 @@ Notable user-visible changes are recorded here.
 
 First public release.
 
-[Unreleased]: https://github.com/asterisk-labs/karu/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/asterisk-labs/karu/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/asterisk-labs/karu/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/asterisk-labs/karu/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/asterisk-labs/karu/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/asterisk-labs/karu/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/asterisk-labs/karu/compare/v0.2.2...v0.2.3

@@ -2,6 +2,13 @@
 
 Releases use [CalVer](https://calver.org/) `YYYY.M.D` from `VERSION`.
 
+## [Unreleased]
+
+### Changed
+
+- The reader now vendors Karu 0.5.1, licensed under the BSD 3-Clause
+  License. Karu 0.5 reuses S3 regions and DNS lookups across reads.
+
 ## [2026.11.29] - 2026-11-29
 
 ### Changed

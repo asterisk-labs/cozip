@@ -1,5 +1,7 @@
 #include "transport.hpp"
 
+#include "../backends/credentials.hpp"
+#include "../backends/s3_signing.hpp"
 #include "../text.hpp"
 #include "http_response.hpp"
 
@@ -465,10 +467,9 @@ std::expected<void, std::string> restrict_to_http(CURL* easy) {
 #endif
 }
 
-// libcurl shuffles on resolution. Bypass its DNS cache so new connections
-// get a fresh order; existing connections need no lookup.
+// Keep fallback lookups and injected addresses bounded by the same cache lifetime.
 std::expected<void, std::string> spread_connections(CURL* easy) {
-    return set_options(easy, CURLOPT_DNS_SHUFFLE_ADDRESSES, 1L, CURLOPT_DNS_CACHE_TIMEOUT, 0L);
+    return set_options(easy, CURLOPT_DNS_SHUFFLE_ADDRESSES, 1L, CURLOPT_DNS_CACHE_TIMEOUT, 60L);
 }
 
 // libcurl 8.7.0 shares one receive buffer per multi handle. Older
@@ -496,6 +497,18 @@ std::expected<void, std::string> apply_http_options(CURL* easy, const HttpReques
         return result;
     if (auto result = apply_string(CURLOPT_CAPATH, options.ca_path); !result)
         return result;
+    switch (backends::ca_default_to_clear(options, backends::running_curl_ca_support())) {
+    case backends::CaDefault::directory:
+        if (auto result = set_option(easy, CURLOPT_CAPATH, static_cast<char*>(nullptr)); !result)
+            return result;
+        break;
+    case backends::CaDefault::bundle:
+        if (auto result = set_option(easy, CURLOPT_CAINFO, static_cast<char*>(nullptr)); !result)
+            return result;
+        break;
+    case backends::CaDefault::none:
+        break;
+    }
     if (auto result = apply_string(CURLOPT_PROXY, options.proxy); !result)
         return result;
     if (auto result = apply_string(CURLOPT_PROXYUSERPWD, options.proxy_user_password); !result)
@@ -512,6 +525,7 @@ struct ProbeState {
     bool follow_redirects = true;
     bool same_origin_redirects_only = false;
     std::string_view original_url;
+    RangeStats* stats = nullptr;
 
     long http_status = 0;
     std::uint64_t total = 0;
@@ -641,6 +655,8 @@ std::size_t probe_body_callback(char* data, std::size_t size, std::size_t count,
         state.error_body_received += *bytes;
         return *bytes;
     }
+    if (state.stats != nullptr)
+        state.stats->received_bytes += *bytes;
     if (!state.started) {
         state.started = true;
         if (!start_body(state, status)) {
@@ -848,6 +864,11 @@ std::expected<void, std::string> configure(Transfer& transfer, CURLSH* share,
     configured = spread_connections(transfer.easy.get());
     if (!configured)
         return configured;
+    if (transfer.resolve) {
+        configured = set_option(transfer.easy.get(), CURLOPT_RESOLVE, transfer.resolve.get());
+        if (!configured)
+            return configured;
+    }
     // Older libcurl may reject resizing a pooled handle's buffer. Its
     // existing buffer remains usable, so this failure is harmless.
     static_cast<void>(
@@ -888,12 +909,13 @@ std::expected<RangeReply, Failure> get_range(const Locator& locator, CURL* easy,
 
     const auto seed = std::chrono::steady_clock::now().time_since_epoch().count();
     std::mt19937 random{static_cast<std::mt19937::result_type>(seed)};
-    std::string region_hint;
+    std::string region_hint = request_builder.known_region(locator);
     bool region_retried = false;
     bool credentials_retried = false;
     RequestDeadline deadline;
     deadline.start(options.request_timeout_seconds);
     int unreachable_attempts = 0;
+    RangeStats stats;
     for (int attempt = 0; attempt < options.max_attempts;) {
         if (deadline.expired())
             return std::unexpected(timeout_failure(locator.resolved.canonical_uri));
@@ -931,11 +953,17 @@ std::expected<RangeReply, Failure> get_range(const Locator& locator, CURL* easy,
                            .fallback_limit = options.range_fallback_limit,
                            .follow_redirects = request->http.follow_redirects,
                            .same_origin_redirects_only = request->http.same_origin_redirects_only,
-                           .original_url = request->url};
+                           .original_url = request->url,
+                           .stats = &stats};
         error_buffer[0] = '\0';
         CURLcode code = curl_easy_perform(easy);
         long http_status = 0;
         curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &http_status);
+        long connects = 0;
+        if (curl_easy_getinfo(easy, CURLINFO_NUM_CONNECTS, &connects) == CURLE_OK && connects > 0)
+            stats.new_connections += static_cast<std::uint64_t>(connects);
+        if (http_status == 429 || http_status == 503)
+            ++stats.throttled;
         if (code == CURLE_WRITE_ERROR && state.cut_short)
             code = CURLE_OK;
         // An empty body never reached the callback.
@@ -955,9 +983,11 @@ std::expected<RangeReply, Failure> get_range(const Locator& locator, CURL* easy,
         if (state.response_region.empty() && locator.resolved.backend == Backend::S3)
             state.response_region = detail::s3_region(error_body);
 
-        if (http_status >= 300 && !region_retried && !state.response_region.empty() &&
+        if (http_status >= 300 && !region_retried &&
+            backends::valid_aws_region(state.response_region) &&
             state.response_region != region_hint && locator.resolved.backend == Backend::S3) {
             region_hint = state.response_region;
+            request_builder.remember_region(locator, region_hint);
             region_retried = true;
             continue;
         }
@@ -966,6 +996,7 @@ std::expected<RangeReply, Failure> get_range(const Locator& locator, CURL* easy,
             detail::credentials_expired(locator.resolved.backend, http_status, error_body)) {
             request_builder.invalidate_credentials(locator);
             credentials_retried = true;
+            ++stats.credential_refreshes;
             continue;
         }
 
@@ -980,10 +1011,14 @@ std::expected<RangeReply, Failure> get_range(const Locator& locator, CURL* easy,
                 return RangeReply{.total = state.total,
                                   .first = range.suffix ? 0 : range.first,
                                   .got = 0,
-                                  .etag = state.etag};
+                                  .etag = state.etag,
+                                  .stats = stats};
             }
             if (range.suffix) {
-                return RangeReply{.total = state.total, .etag = state.etag, .suffix_ignored = true};
+                return RangeReply{.total = state.total,
+                                  .etag = state.etag,
+                                  .suffix_ignored = true,
+                                  .stats = stats};
             }
         }
 
@@ -1022,12 +1057,19 @@ std::expected<RangeReply, Failure> get_range(const Locator& locator, CURL* easy,
                     Failure{KARU_ERR_HTTP, concat(redact_url(request->url),
                                                   ": response body does not match Content-Range")});
             }
-            return RangeReply{state.total, state.range_first, state.stored, state.etag};
+            return RangeReply{.total = state.total,
+                              .first = state.range_first,
+                              .got = state.stored,
+                              .etag = state.etag,
+                              .stats = stats};
         }
 
         if (code == CURLE_OK && http_status == 200) {
             if (state.suffix_ignored)
-                return RangeReply{.total = state.total, .etag = state.etag, .suffix_ignored = true};
+                return RangeReply{.total = state.total,
+                                  .etag = state.etag,
+                                  .suffix_ignored = true,
+                                  .stats = stats};
             if (state.range_fallback_rejected) {
                 return std::unexpected(Failure{
                     KARU_ERR_HTTP,
@@ -1039,7 +1081,11 @@ std::expected<RangeReply, Failure> get_range(const Locator& locator, CURL* easy,
                     Failure{KARU_ERR_HTTP,
                             concat(redact_url(request->url), ": the server reported no size")});
             }
-            return RangeReply{state.total, state.range_first, state.stored, state.etag};
+            return RangeReply{.total = state.total,
+                              .first = state.range_first,
+                              .got = state.stored,
+                              .etag = state.etag,
+                              .stats = stats};
         }
 
         if (code == CURLE_OK && http_status >= 200 && http_status < 300) {
@@ -1058,6 +1104,7 @@ std::expected<RangeReply, Failure> get_range(const Locator& locator, CURL* easy,
             http_status == 400 && error_body.find("RequestTimeout") != std::string_view::npos;
         if (attempt < options.max_attempts && unreachable_attempts < kUnreachableAttempts &&
             (detail::transient(code, http_status) || request_timeout)) {
+            ++stats.retries;
             const auto wait = detail::retry_delay(attempt, state.retry_after, random);
             if (!deadline.can_wait_for(wait))
                 return std::unexpected(timeout_failure(

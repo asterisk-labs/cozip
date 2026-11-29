@@ -5,6 +5,7 @@
 #include "../request_builder.hpp"
 #include "batch.hpp"
 #include "curl_types.hpp"
+#include "resolver.hpp"
 #include "transfer.hpp"
 #include "transport.hpp"
 
@@ -35,17 +36,23 @@ struct CurlShareState {
     std::array<std::mutex, CURL_LOCK_DATA_LAST> locks;
 };
 
-// Owned by the I/O thread. Other threads may call curl_multi_wakeup or set
-// cancellation_pending; transfers arrive through the engine's HTTP queue.
+// Owned by the I/O thread. Other threads may call curl_multi_wakeup, set
+// cancellation_pending or read occupied; transfers arrive through the engine's
+// HTTP queue.
 struct IoLoop {
     std::uint64_t bit = 0;
     std::size_t limit = 0;
+    // Slots in use, as last published by the loop. Producers read it to choose
+    // a loop; it may lag, so no transfer depends on it.
+    std::atomic<std::size_t> occupied{0};
     Multi multi;
     std::thread thread;
     std::vector<Easy> easy_pool;
     std::deque<std::unique_ptr<Transfer>> pending;
     std::unordered_map<Transfer*, std::unique_ptr<Transfer>> active;
     std::deque<Retry> retries;
+    // Prepared transfers waiting for their host's first lookup; they hold slots.
+    std::deque<std::unique_ptr<Transfer>> resolving;
     std::atomic<bool> cancellation_pending{false};
 };
 
@@ -67,13 +74,15 @@ class Engine {
     // Stores the first head.size() and the last tail.size() visible bytes, or
     // all of them when the object is shorter.
     karu_status read_ends(const Locator& locator, std::span<std::byte> head,
-                          std::span<std::byte> tail, std::uint64_t& size, std::string& etag);
+                          std::span<std::byte> tail, std::uint64_t& size, std::string& etag,
+                          transport::RangeStats* stats = nullptr);
 
   private:
     void io_loop(IoLoop& loop);
     void file_loop();
     void credential_loop();
-    void start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer);
+    // `prepared` resumes a transfer that waited for its host's lookup.
+    void start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer, bool prepared = false);
     void finish_transfer(std::unique_ptr<Transfer> transfer, karu_status status,
                          std::string detail = {});
     void deliver(Transfer& transfer, karu_status status, const std::string& detail);
@@ -83,7 +92,10 @@ class Engine {
     void take_http(IoLoop& loop);
     static void recycle_handle(IoLoop& loop, Transfer& transfer) noexcept;
     void wake_loops() noexcept;
-    void wake_idle_loops(std::size_t count) noexcept;
+    static void publish_occupied(IoLoop& loop) noexcept;
+    // Wake one loop for queued transfers, never `except`.
+    void wake_for_backlog(const IoLoop* except = nullptr) noexcept;
+    void wake_idle_loop() noexcept;
     void stop_workers() noexcept;
     [[nodiscard]] Easy take_size_handle();
     void return_size_handle(Easy handle) noexcept;
@@ -100,6 +112,7 @@ class Engine {
     CurlShareState share_state_;
     Share share_;
     std::vector<std::unique_ptr<IoLoop>> loops_;
+    HostResolver resolver_{[this] { wake_loops(); }};
     // Synchronous probes need handles separate from the I/O loops.
     std::mutex size_pool_mutex_;
     std::vector<Easy> size_pool_;
@@ -116,7 +129,7 @@ class Engine {
     std::deque<std::unique_ptr<Transfer>> http_queue_;
     std::atomic<std::size_t> http_backlog_{0};
     // Bits mark loops about to poll with spare capacity. Producers clear a
-    // bit before waking that loop; see wake_idle_loops() and io_loop().
+    // bit before waking that loop; see wake_idle_loop() and io_loop().
     std::atomic<std::uint64_t> idle_loops_{0};
 };
 
