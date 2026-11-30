@@ -1,6 +1,6 @@
 # Debugging
 
-Messages below were captured from cozip 2026.11.29 with the native reader (Python, R,
+Messages below were captured from cozip 2026.11.30 with the native reader (Python, R,
 Julia and C), the JavaScript reader and the DuckDB community extension 2.0.1 on DuckDB
 1.5.5. libcozip messages, the reader's included, are the same in every binding; Python
 shows them as `CozipError: [NAME] message`, R as `[cozip:NAME] message`, Julia as

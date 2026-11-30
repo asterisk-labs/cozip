@@ -1,6 +1,6 @@
 # JavaScript reader
 
-Everything here is `@asterisk-labs/cozip` 2026.11.29 as implemented in
+Everything here is `@asterisk-labs/cozip` 2026.11.30 as implemented in
 `javascript/src/index.js`, run on Node 24 with hyparquet 1.25.8. The package only reads;
 there is no JavaScript writer.
 
@@ -26,7 +26,7 @@ npm install @asterisk-labs/cozip
 - Dependencies: `hyparquet` and `hyparquet-compressors`, so manifests compressed with
   Snappy, gzip, Brotli, zstd or LZ4 decode.
 - No bundler step is needed in the browser:
-  `import { read } from "https://esm.sh/@asterisk-labs/cozip@2026.11.29"` is what
+  `import { read } from "https://esm.sh/@asterisk-labs/cozip@2026.11.30"` is what
   `docs/assets/js/playground.js` does.
 
 ## 2. `read(url, options)`

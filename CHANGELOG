@@ -2,7 +2,7 @@
 
 Releases use [CalVer](https://calver.org/) `YYYY.M.D` from `VERSION`.
 
-## [Unreleased]
+## [2026.11.30] - 2026-11-30
 
 ### Changed
 
@@ -448,6 +448,7 @@ Releases use [CalVer](https://calver.org/) `YYYY.M.D` from `VERSION`.
 - GitHub Release with `libcozip-<version>-<platform>.{tar.gz,zip}`
   archives for C-standalone consumers.
 
+[2026.11.30]: https://github.com/asterisk-labs/cozip/compare/v2026.11.29...v2026.11.30
 [2026.11.29]: https://github.com/asterisk-labs/cozip/compare/v2026.11.23...v2026.11.29
 [2026.11.23]: https://github.com/asterisk-labs/cozip/compare/v2026.9.27...v2026.11.23
 [2026.9.27]: https://github.com/asterisk-labs/cozip/compare/v2026.9.17...v2026.9.27

@@ -1,7 +1,7 @@
 Package: cozip
 Type: Package
 Title: Cloud-Optimized ZIP - Open a ZIP Like a Table
-Version: 2026.11.29
+Version: 2026.11.30
 Date: 2026-11-23
 Authors@R: c(
     person("Cesar", "Aybar", email = "cesar@asterisk.coop", role = c("aut", "cre")),
