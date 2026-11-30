@@ -2,51 +2,51 @@
 arch = "aarch64"
 os = "linux"
 libc = "glibc"
-git-tree-sha1 = "f575090e4b042db0336de148c25b11702d500fd8"
+git-tree-sha1 = "94c9e4d140eabcc5dfdc9f776b169f5cae68242c"
 lazy = true
 
     [[cozip.download]]
-    url = "https://github.com/asterisk-labs/cozip/releases/download/v2026.11.29/libcozip-2026.11.29-linux-aarch64.tar.gz"
-    sha256 = "91c5b9b6c4e9e24f380934d42430500107e8ad457b68dec2974037492b291162"
+    url = "https://github.com/asterisk-labs/cozip/releases/download/v2026.11.30/libcozip-2026.11.30-linux-aarch64.tar.gz"
+    sha256 = "9963b7bc955947f76b4693abacda9be5bc85ed0a00901eb50c743246145388e2"
 
 [[cozip]]
 arch = "x86_64"
 os = "linux"
 libc = "glibc"
-git-tree-sha1 = "684e4d1a9ccfc4fb88bf514adab362182d8c218b"
+git-tree-sha1 = "75c9d8590753c13f018c5d4842622a3fe233821d"
 lazy = true
 
     [[cozip.download]]
-    url = "https://github.com/asterisk-labs/cozip/releases/download/v2026.11.29/libcozip-2026.11.29-linux-x86_64.tar.gz"
-    sha256 = "2976f21501e27ad250965cb9685f7ddf0b0b8af24e3d2aee7f3073e0fbd39daf"
+    url = "https://github.com/asterisk-labs/cozip/releases/download/v2026.11.30/libcozip-2026.11.30-linux-x86_64.tar.gz"
+    sha256 = "cae83462049adfa7334e3cf6759a2df7e5fd4f10b04a77cad0ecd33f46616bfa"
 
 [[cozip]]
 arch = "x86_64"
 os = "macos"
-git-tree-sha1 = "d2fe3c03d6058c897124dcbe64b798dabea5cdfe"
+git-tree-sha1 = "e8b6cd9b9794f8c0484f8c5118f0483516b20ee2"
 lazy = true
 
     [[cozip.download]]
-    url = "https://github.com/asterisk-labs/cozip/releases/download/v2026.11.29/libcozip-2026.11.29-macos-x86_64.tar.gz"
-    sha256 = "d3a1eeb327a52f959215ed9809cd66af0d5c947c84a501b8bbc91cc0e2c66475"
+    url = "https://github.com/asterisk-labs/cozip/releases/download/v2026.11.30/libcozip-2026.11.30-macos-x86_64.tar.gz"
+    sha256 = "b0c06d25f1e5498e5d6d2198e3dc4a10ce40605feed8d7e90d89dd3f3b16cc72"
 
 [[cozip]]
 arch = "aarch64"
 os = "macos"
-git-tree-sha1 = "39e0db9a56de03943276a862524daaa9fbc6408a"
+git-tree-sha1 = "4a48775192cc9752b367a4216da846b8697e17aa"
 lazy = true
 
     [[cozip.download]]
-    url = "https://github.com/asterisk-labs/cozip/releases/download/v2026.11.29/libcozip-2026.11.29-macos-aarch64.tar.gz"
-    sha256 = "0f152f5c5ac769c942812476b9ad3949422bfa75eb0e414a1a5134ca75e4c80f"
+    url = "https://github.com/asterisk-labs/cozip/releases/download/v2026.11.30/libcozip-2026.11.30-macos-aarch64.tar.gz"
+    sha256 = "1eb37201672dd6eedaf99a8f7b2f521cac964e94468cd9b9ac5172a70eb0abf2"
 
 [[cozip]]
 arch = "x86_64"
 os = "windows"
-git-tree-sha1 = "d95f72284ea891fb2c50be3ced17168a94f9684a"
+git-tree-sha1 = "b71f46e1c275bb064617e43c0765507ea7967a26"
 lazy = true
 
     [[cozip.download]]
-    url = "https://github.com/asterisk-labs/cozip/releases/download/v2026.11.29/libcozip-2026.11.29-windows-x86_64.tar.gz"
-    sha256 = "8b7e2261da64fbfbcbd1d9a49fe28fc3a98bb059d757ab9c3784e8ee2c7584c2"
+    url = "https://github.com/asterisk-labs/cozip/releases/download/v2026.11.30/libcozip-2026.11.30-windows-x86_64.tar.gz"
+    sha256 = "f962bcf94a81db388a696cc0c201176ad25b33cfd62a4ee098c7f4f775f89a5a"
 
