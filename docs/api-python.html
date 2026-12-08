@@ -64,7 +64,7 @@
     <article class="content">
       <h1>Python</h1>
 <ul class="facts">
-        <li>Package <code>cozip</code> on <a href="https://pypi.org/project/cozip/" rel="noopener noreferrer">PyPI</a>, with wheels for Linux x86-64 and aarch64, macOS arm64 and x86-64 and Windows x86-64, on Python 3.10 or newer.</li>
+        <li>Package <code>cozip</code> on <a href="https://pypi.org/project/cozip/" rel="noopener noreferrer">PyPI</a>, with wheels for Linux x86-64 and aarch64, macOS arm64 and x86-64 and Windows x86-64, on Python 3.11 or newer.</li>
       </ul>
 <pre><code class="language-sh">pip install cozip</code></pre>
       <p>Python calls libcozip through cffi, writes manifests with pyarrow and decodes them with DuckDB. The public names are <a href="#write"><code>write</code></a> and its alias <code>create</code>, <a href="#stage_metadata"><code>stage_metadata</code></a>, <a href="#stage_create"><code>stage_create</code></a>, <a href="#read"><code>read</code></a>, <a href="#errors"><code>CozipError</code></a>, <a href="#native"><code>lib</code>, <code>ffi</code></a> and <code>__version__</code>.</p>
