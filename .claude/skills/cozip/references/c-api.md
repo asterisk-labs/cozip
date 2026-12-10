@@ -4,7 +4,7 @@ The public header is `core/cozip.h`; the writer is `core/cozip.c`, linked static
 against the vendored libzip 1.11.4 and zlib 1.3.1, and the Flat reader is
 `core/cozip_read.c`, which fetches bytes through the vendored karu 0.6.2 (C++23, libcurl,
 OpenSSL). The examples below compiled with `-std=c11 -Wall -Wextra` and ran against a
-2026.11.30 build on macOS arm64.
+2026.12.10 build on macOS arm64.
 
 ## Contents
 
