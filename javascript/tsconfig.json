@@ -1,5 +1,6 @@
 {
   "compilerOptions": {
+    "rootDir": "src",
     "allowJs": true,
     "checkJs": true,
     "declaration": true,
