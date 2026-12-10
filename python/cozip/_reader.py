@@ -128,7 +128,7 @@ def _location_base(source: str) -> str:
     try:
         if status != 0:
             raise CozipError.from_message(status, message[0])
-        return ffi.string(base[0]).decode("ascii")
+        return ffi.string(base[0]).decode("utf-8")
     finally:
         lib.cozip_free(base[0])
         lib.cozip_free(message[0])

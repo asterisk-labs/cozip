@@ -139,6 +139,32 @@ static char *percent_encode_path(const char *path) {
     return out;
 }
 
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Decode a file:// path as karu does. Escapes karu rejects stay as written. */
+static char *percent_decode(const char *text) {
+    char *out = (char *)malloc(strlen(text) + 1);
+    if (!out) return NULL;
+    char *o = out;
+    while (*text) {
+        int high = text[0] == '%' ? hex_digit(text[1]) : -1;
+        int low = high < 0 ? -1 : hex_digit(text[2]);
+        if (low >= 0 && high * 16 + low != 0) {
+            *o++ = (char)(high * 16 + low);
+            text += 3;
+        } else {
+            *o++ = *text++;
+        }
+    }
+    *o = '\0';
+    return out;
+}
+
 
 /* GDAL location base */
 
@@ -208,7 +234,7 @@ static cozip_status_t vsi_base(const char *path, char **out,
     } else if (starts_with(path, "file://")) {
         const char *local = path + 7;
         if (starts_with(local, "localhost/")) local += 9;
-        base = format("%s", local);
+        base = percent_decode(local);
     } else if ((base = expand_home(path)) != NULL) {
         /* the bytes are read from the expanded path; GDAL does not expand ~ */
     } else {
