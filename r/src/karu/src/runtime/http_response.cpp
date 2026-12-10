@@ -19,15 +19,7 @@ std::string_view coding(std::string_view value) noexcept {
 }
 
 bool same_coding(std::string_view left, std::string_view right) noexcept {
-    // Content codings are ASCII tokens; compare them without the locale.
-    const auto fold = [](unsigned char value) {
-        return value >= 'A' && value <= 'Z' ? static_cast<unsigned char>(value + ('a' - 'A'))
-                                            : value;
-    };
-    left = coding(left);
-    right = coding(right);
-    return std::ranges::equal(left, right,
-                              [&](unsigned char a, unsigned char b) { return fold(a) == fold(b); });
+    return ascii_iequal(coding(left), coding(right));
 }
 
 std::string summarize(std::string_view body) {
@@ -35,16 +27,20 @@ std::string summarize(std::string_view body) {
     result.reserve(std::min(body.size(), kErrorSummaryLimit));
     bool pending_space = false;
     for (const char character : body) {
-        if (static_cast<unsigned char>(character) <= ' ') {
+        const auto byte = static_cast<unsigned char>(character);
+        if (byte <= ' ') {
             pending_space = true;
             continue;
         }
-        if (pending_space && !result.empty())
+        // Stop before a UTF-8 sequence that would not fit whole.
+        const std::size_t sequence = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+        const std::size_t space = pending_space && !result.empty() ? 1 : 0;
+        if (result.size() + space + sequence > kErrorSummaryLimit)
+            break;
+        if (space != 0)
             result.push_back(' ');
         pending_space = false;
         result.push_back(character);
-        if (result.size() == kErrorSummaryLimit)
-            break;
     }
     return result;
 }
@@ -75,7 +71,9 @@ bool transient(CURLcode code, long status) noexcept {
     case CURLE_HTTP2_STREAM:
         return true;
     default:
-        return status == 408 || status == 425 || status == 429 || (status >= 500 && status < 600);
+        // 501 and 505 refuse the request itself, and a retry sends the same one.
+        return status == 408 || status == 425 || status == 429 ||
+               (status >= 500 && status < 600 && status != 501 && status != 505);
     }
 }
 
@@ -91,6 +89,52 @@ std::string s3_region(std::string_view body) {
                                          : std::string(body.substr(begin, end - begin));
 }
 
+namespace {
+
+bool parse_u64(std::string_view text, std::uint64_t& value) noexcept {
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    return result.ec == std::errc{} && result.ptr == text.data() + text.size();
+}
+
+} // namespace
+
+bool parse_content_range(std::string_view value, std::uint64_t& first, std::uint64_t& last,
+                         std::uint64_t& total, bool& have_total) noexcept {
+    constexpr std::string_view prefix = "bytes ";
+    if (!value.starts_with(prefix))
+        return false;
+    value.remove_prefix(prefix.size());
+    const auto dash = value.find('-');
+    const auto slash = value.find('/');
+    if (dash == std::string_view::npos || slash == std::string_view::npos || dash == 0 ||
+        dash > slash) {
+        return false;
+    }
+    if (!parse_u64(value.substr(0, dash), first) ||
+        !parse_u64(value.substr(dash + 1, slash - dash - 1), last) || last < first) {
+        return false;
+    }
+    const std::string_view total_text = value.substr(slash + 1);
+    have_total = total_text != "*";
+    if (have_total && (!parse_u64(total_text, total) || total == 0 || last >= total))
+        return false;
+    return !total_text.empty();
+}
+
+bool parse_unsatisfied_content_range(std::string_view value, std::uint64_t& total) noexcept {
+    constexpr std::string_view prefix = "bytes */";
+    return value.starts_with(prefix) && parse_u64(value.substr(prefix.size()), total);
+}
+
+bool is_strong_etag(std::string_view value) noexcept {
+    if (value.size() < 2 || value.front() != '"' || value.back() != '"')
+        return false;
+    value.remove_prefix(1);
+    value.remove_suffix(1);
+    return std::ranges::all_of(value,
+                               [](unsigned char c) { return c >= 0x21 && c != '"' && c != 0x7f; });
+}
+
 bool credentials_expired(Backend backend, long status, std::string_view body) noexcept {
     if (status == 401 &&
         (backend == Backend::Gcs || backend == Backend::Azure || backend == Backend::Source)) {
@@ -104,9 +148,9 @@ bool credentials_expired(Backend backend, long status, std::string_view body) no
 }
 
 bool credentials_expired(const Transfer& transfer) noexcept {
-    return credentials_expired(
-        transfer.locator->resolved.backend, transfer.http_status,
-        std::string_view(transfer.http_buffers->error_body.data(), transfer.error_body_size));
+    return credentials_expired(transfer.locator->resolved.backend, transfer.exchange->http_status,
+                               std::string_view(transfer.exchange->http_buffers->error_body.data(),
+                                                transfer.exchange->error_body_size));
 }
 
 int retry_after_seconds(std::string_view value, std::time_t now) noexcept {
@@ -162,34 +206,50 @@ std::string transformation_detail(std::string_view url, const EncodingHeaders& e
                        "body is not the stored bytes");
 }
 
+std::uint64_t announced_length(const Transfer& transfer) noexcept {
+    return transfer.exchange->content_range_end - transfer.exchange->content_range_start + 1;
+}
+
+// A 206 body that ended cleanly before its Content-Range did. It is retried
+// like a connection cut short (CURLE_PARTIAL_FILE).
+bool short_partial_body(const Transfer& transfer, CURLcode code) noexcept {
+    return code == CURLE_OK && transfer.exchange->http_status == 206 &&
+           transfer.exchange->content_range_matches &&
+           transfer.received - transfer.exchange->resumed < announced_length(transfer);
+}
+
 } // namespace detail
 
 bool succeeded(const Transfer& transfer, CURLcode code) noexcept {
-    const bool transport_ok = code == CURLE_OK || transfer.satisfied;
-    if (!transport_ok || transfer.http_status < 200 || transfer.http_status >= 300)
+    const bool transport_ok = code == CURLE_OK || transfer.exchange->satisfied;
+    // Only 200 and 206 carry the object's bytes at known offsets.
+    if (!transport_ok ||
+        (transfer.exchange->http_status != 200 && transfer.exchange->http_status != 206))
         return false;
-    if (detail::transformed(transfer.encoding))
+    if (detail::transformed(transfer.exchange->encoding))
         return false;
-    if (transfer.http_status != 206)
+    if (transfer.exchange->http_status == 200)
         return true;
-    if (!transfer.content_range_matches) {
+    if (!transfer.exchange->content_range_matches) {
         return false;
     }
-    return transfer.received - transfer.resumed ==
-           transfer.content_range_end - transfer.content_range_start + 1;
+    return transfer.received - transfer.exchange->resumed == detail::announced_length(transfer);
 }
 
 bool retryable(const Transfer& transfer, CURLcode code) noexcept {
-    if (detail::transient(code, transfer.http_status))
+    if (detail::transient(code, transfer.exchange->http_status) ||
+        detail::short_partial_body(transfer, code))
         return true;
     // Karu may restart on a new version, but must honor a caller's if_match.
     if (transfer.if_match.empty() &&
-        (transfer.version_changed ||
-         (transfer.http_status == 412 && !transfer.resume_etag.empty()))) {
+        (transfer.exchange->version_changed ||
+         (transfer.exchange->http_status == 412 && !transfer.exchange->resume_etag.empty()))) {
         return true;
     }
-    const std::string_view body(transfer.http_buffers->error_body.data(), transfer.error_body_size);
-    return transfer.http_status == 400 && body.find("RequestTimeout") != std::string_view::npos;
+    const std::string_view body(transfer.exchange->http_buffers->error_body.data(),
+                                transfer.exchange->error_body_size);
+    return transfer.exchange->http_status == 400 &&
+           body.find("RequestTimeout") != std::string_view::npos;
 }
 
 bool unreachable(CURLcode code) noexcept {
@@ -198,61 +258,82 @@ bool unreachable(CURLcode code) noexcept {
 
 Failure failure(const Transfer& transfer, CURLcode code) {
     const std::string url = redact_url(transfer.url());
-    if (transfer.redirect_blocked) {
+    if (transfer.exchange->redirect_blocked) {
         return {KARU_ERR_HTTP,
                 concat(url, ": cross-origin redirect blocked because KARU_HTTP_HEADERS is set")};
     }
-    if (transfer.http_status >= 200 && transfer.http_status < 300 &&
-        detail::transformed(transfer.encoding)) {
-        return {KARU_ERR_HTTP, detail::transformation_detail(url, transfer.encoding)};
+    if (transfer.exchange->http_status >= 200 && transfer.exchange->http_status < 300 &&
+        detail::transformed(transfer.exchange->encoding)) {
+        return {KARU_ERR_HTTP, detail::transformation_detail(url, transfer.exchange->encoding)};
     }
-    if (transfer.version_changed && !transfer.if_match.empty()) {
-        return {KARU_ERR_PRECONDITION,
-                concat(url, ": the server ignored If-Match and sent ETag ", transfer.response_etag,
-                       ", so the object no longer matches if_match")};
+    if (transfer.exchange->http_status >= 200 && transfer.exchange->http_status < 300 &&
+        transfer.exchange->http_status != 200 && transfer.exchange->http_status != 206) {
+        return {KARU_ERR_HTTP, concat(url, ": unexpected HTTP ", transfer.exchange->http_status,
+                                      " response to a range request")};
     }
-    if (transfer.version_changed || (transfer.http_status == 412 && transfer.if_match.empty() &&
-                                     !transfer.resume_etag.empty())) {
+    if (transfer.exchange->version_changed && !transfer.if_match.empty()) {
+        return {KARU_ERR_PRECONDITION, concat(url, ": the server ignored If-Match and sent ETag ",
+                                              transfer.exchange->response_etag,
+                                              ", so the object no longer matches if_match")};
+    }
+    if (transfer.exchange->version_changed ||
+        (transfer.exchange->http_status == 412 && transfer.if_match.empty() &&
+         !transfer.exchange->resume_etag.empty())) {
         return {KARU_ERR_HTTP,
                 concat(url, ": the object changed while an interrupted read was being resumed")};
     }
-    if (transfer.range_fallback_rejected) {
+    if (transfer.exchange->range_fallback_rejected) {
         return {KARU_ERR_HTTP,
                 concat(url, ": server ignored Range; refusing to discard ", transfer.offset,
-                       " bytes (limit ", transfer.range_fallback_limit, ")")};
+                       " bytes (limit ", transfer.exchange->range_fallback_limit, ")")};
     }
-    if (transfer.http_status == 206 && !transfer.content_range_matches) {
-        const std::uint64_t requested_first = transfer.offset + transfer.resumed;
+    if (transfer.exchange->http_status == 206 && !transfer.exchange->content_range_matches) {
+        const std::uint64_t requested_first = transfer.offset + transfer.exchange->resumed;
         const std::uint64_t requested_end = transfer.offset + transfer.length - 1;
-        if (!transfer.content_range_seen) {
+        if (!transfer.exchange->content_range_seen) {
             return {KARU_ERR_HTTP, concat(url, ": missing Content-Range for requested [",
                                           requested_first, ", ", requested_end, "]")};
         }
-        if (!transfer.content_range_valid) {
+        if (!transfer.exchange->content_range_valid) {
             return {KARU_ERR_HTTP, concat(url, ": malformed Content-Range for requested [",
                                           requested_first, ", ", requested_end, "]")};
         }
-        return {KARU_ERR_HTTP, concat(url, ": Content-Range [", transfer.content_range_start, ", ",
-                                      transfer.content_range_end, "] does not satisfy requested [",
-                                      requested_first, ", ", requested_end, "]")};
+        return {KARU_ERR_HTTP,
+                concat(url, ": Content-Range [", transfer.exchange->content_range_start, ", ",
+                       transfer.exchange->content_range_end, "] does not satisfy requested [",
+                       requested_first, ", ", requested_end, "]")};
     }
-    if (code != CURLE_OK && transfer.http_status >= 300 && transfer.http_status < 400 &&
-        transfer.http->follow_redirects) {
-        const char* message = transfer.http_buffers->error[0] != '\0'
-                                  ? transfer.http_buffers->error.data()
+    if (transfer.exchange->http_status == 206 &&
+        (code == CURLE_OK || transfer.exchange->satisfied)) {
+        const std::uint64_t got = transfer.received - transfer.exchange->resumed;
+        const std::uint64_t announced = detail::announced_length(transfer);
+        if (got < announced) {
+            return {KARU_ERR_NETWORK,
+                    concat(url, ": body has ", got, " bytes, Content-Range announced ", announced)};
+        }
+        if (got > announced) {
+            return {KARU_ERR_HTTP, concat(url, ": body exceeds the ", announced,
+                                          " bytes announced by Content-Range")};
+        }
+    }
+    if (code != CURLE_OK && transfer.exchange->http_status >= 300 &&
+        transfer.exchange->http_status < 400 && transfer.exchange->http->follow_redirects) {
+        const char* message = transfer.exchange->http_buffers->error[0] != '\0'
+                                  ? transfer.exchange->http_buffers->error.data()
                                   : curl_easy_strerror(code);
         return {KARU_ERR_NETWORK, concat(url, ": ", message)};
     }
-    if (transfer.http_status >= 300) {
-        std::string message = concat(url, ": HTTP ", transfer.http_status);
-        const std::string body = detail::summarize(
-            std::string_view(transfer.http_buffers->error_body.data(), transfer.error_body_size));
+    if (transfer.exchange->http_status >= 300) {
+        std::string message = concat(url, ": HTTP ", transfer.exchange->http_status);
+        const std::string body =
+            detail::summarize(std::string_view(transfer.exchange->http_buffers->error_body.data(),
+                                               transfer.exchange->error_body_size));
         if (!body.empty())
             message += ": " + body;
-        return {detail::status_for_http(transfer.http_status), std::move(message)};
+        return {detail::status_for_http(transfer.exchange->http_status), std::move(message)};
     }
-    const char* message = transfer.http_buffers->error[0] != '\0'
-                              ? transfer.http_buffers->error.data()
+    const char* message = transfer.exchange->http_buffers->error[0] != '\0'
+                              ? transfer.exchange->http_buffers->error.data()
                               : curl_easy_strerror(code);
     return {KARU_ERR_NETWORK, concat(url, ": ", message)};
 }

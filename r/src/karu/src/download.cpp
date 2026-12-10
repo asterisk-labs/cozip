@@ -131,11 +131,8 @@ karu_status download(karu_client* client, const karu_locator* locator, std::stri
             .tag = &slot.part,
             .if_match = summary.etag.empty() ? nullptr : summary.etag.c_str(),
         };
-        karu_submit_options submit = KARU_SUBMIT_OPTIONS_INIT;
-        submit.coalesce_gap = 0;
         karu_batch* raw_batch = nullptr;
-        const karu_status submitted =
-            karu_client_submit_with(client, &request, 1, &submit, &raw_batch);
+        const karu_status submitted = karu_client_submit(client, &request, 1, &raw_batch);
         if (submitted == KARU_OK)
             slot.batch.reset(raw_batch);
         return submitted;

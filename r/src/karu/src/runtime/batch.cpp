@@ -2,6 +2,7 @@
 
 #include "../platform.hpp"
 
+#include <cassert>
 #include <chrono>
 #include <utility>
 
@@ -26,9 +27,15 @@ karu_status karu_batch::next(karu::Completion& out, int timeout_ms) {
     return KARU_OK;
 }
 
-void karu_batch::push(karu::Completion completion) {
+karu::Completion& karu_batch::claim() noexcept {
+    assert(!spare.empty());
+    ready.splice(ready.end(), spare, spare.begin());
+    return ready.back();
+}
+
+void karu_batch::push(karu::Completion completion) noexcept {
     std::lock_guard lock(mutex);
-    ready.push_back(std::move(completion));
+    claim() = std::move(completion);
     if (pending_parts > 0)
         --pending_parts;
     cv.notify_all();

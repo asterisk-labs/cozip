@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <ctime>
 #include <span>
 #include <unordered_map>
@@ -52,7 +51,8 @@ load_azure_credentials(const ConfigSnapshot& config, std::string_view path) {
             config.option(path, "AZURE_AUTHORITY_HOST", "https://login.microsoftonline.com"));
         const std::string scope =
             config.option(path, "AZURE_STORAGE_SCOPE", "https://storage.azure.com/.default");
-        return oauth_token(authority + "/" + form_encode(tenant) + "/oauth2/v2.0/token",
+        return oauth_token("Azure service principal token request",
+                           authority + "/" + form_encode(tenant) + "/oauth2/v2.0/token",
                            "client_id=" + form_encode(client) + grant +
                                "&scope=" + form_encode(scope) + "&grant_type=client_credentials",
                            {}, config.http_options(path));
@@ -93,9 +93,9 @@ load_azure_credentials(const ConfigSnapshot& config, std::string_view path) {
         if (!response)
             return std::unexpected(response.error());
         if (response->status < 200 || response->status >= 300) {
-            return std::unexpected(RequestError{
-                KARU_ERR_CREDENTIALS,
-                concat("Azure App Service identity returned HTTP ", response->status)});
+            return std::unexpected(
+                RequestError{KARU_ERR_CREDENTIALS, concat("Azure App Service identity returned ",
+                                                          failed_response(*response))});
         }
         ProviderCredentials result;
         result.bearer_token = json_string(response->body, "access_token").value_or("");
@@ -121,9 +121,9 @@ load_azure_credentials(const ConfigSnapshot& config, std::string_view path) {
         return std::unexpected(response.error());
     if (response && (response->status < 200 || response->status >= 300) &&
         config.has_option(path, "IMDS_ENDPOINT")) {
-        return std::unexpected(RequestError{
-            KARU_ERR_CREDENTIALS,
-            concat("Azure managed identity endpoint returned HTTP ", response->status)});
+        return std::unexpected(
+            RequestError{KARU_ERR_CREDENTIALS, concat("Azure managed identity endpoint returned ",
+                                                      failed_response(*response))});
     }
     if (response && response->status >= 200 && response->status < 300) {
         ProviderCredentials result;

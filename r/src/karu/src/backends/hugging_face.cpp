@@ -1,9 +1,9 @@
+#include "../text.hpp"
 #include "contract.hpp"
 #include "credentials.hpp"
 #include "url.hpp"
 
 namespace karu::backends {
-namespace {
 
 std::expected<std::string, RequestError> hugging_face_token(const ConfigSnapshot& config,
                                                             std::string_view path) {
@@ -26,10 +26,9 @@ std::expected<std::string, RequestError> hugging_face_token(const ConfigSnapshot
     return trim(std::move(*contents));
 }
 
-} // namespace
-
 std::expected<PreparedRequest, RequestError> prepare_hugging_face(const ConfigSnapshot& config,
                                                                   const Resolved& object,
+                                                                  std::string_view token,
                                                                   std::string_view if_match) {
     std::string endpoint = without_trailing_slash(
         config.option(object.canonical_uri, "HF_ENDPOINT", "https://huggingface.co"));
@@ -44,11 +43,8 @@ std::expected<PreparedRequest, RequestError> prepare_hugging_face(const ConfigSn
         return std::unexpected(RequestError{KARU_ERR_CONFIG, "HF_ENDPOINT cannot contain a query"});
 
     PreparedRequest request{endpoint + object.target, {}};
-    auto token = hugging_face_token(config, object.canonical_uri);
-    if (!token)
-        return std::unexpected(token.error());
-    if (!token->empty())
-        request.headers.emplace_back("Authorization", "Bearer " + *token);
+    if (!token.empty())
+        request.headers.emplace_back("Authorization", concat("Bearer ", token));
     if (!if_match.empty())
         request.headers.emplace_back("If-Match", if_match);
     if (auto headers = add_configured_headers(config, object.canonical_uri, request.headers, true);

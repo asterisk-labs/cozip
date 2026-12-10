@@ -18,6 +18,7 @@ option(KARU_BUILD_TESTS      "Build the Karu component tests" OFF)
 option(KARU_BUILD_BENCHMARKS "Build the Karu development benchmarks" OFF)
 option(KARU_WERROR            "Treat warnings in Karu as errors" OFF)
 option(KARU_COVERAGE          "Instrument Karu for GCC coverage reporting" OFF)
+option(KARU_FUZZ              "Build the libFuzzer targets with Clang" OFF)
 set(KARU_SANITIZE "" CACHE STRING
     "Sanitizers used to compile and link Karu component tests")
 
@@ -111,6 +112,16 @@ if(KARU_COVERAGE)
     target_link_options(karu PUBLIC --coverage)
 endif()
 
+if(KARU_FUZZ)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "KARU_FUZZ requires Clang")
+    endif()
+    set(KARU_FUZZ_FLAGS -fsanitize=address,undefined -fno-sanitize-recover=undefined -g
+        -fno-omit-frame-pointer)
+    target_compile_options(karu PRIVATE ${KARU_FUZZ_FLAGS} -fsanitize=fuzzer-no-link)
+    target_link_options(karu PUBLIC -fsanitize=address,undefined)
+endif()
+
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -146,4 +157,8 @@ endif()
 
 if(KARU_BUILD_BENCHMARKS)
     add_subdirectory(benchmarks)
+endif()
+
+if(KARU_FUZZ)
+    add_subdirectory(tests/fuzz)
 endif()

@@ -13,9 +13,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <chrono>
 #include <cstring>
-#include <filesystem>
 #include <future>
 #include <random>
 #include <stdexcept>
@@ -81,8 +81,9 @@ std::mt19937 retry_generator(const void* identity) {
 
 std::string timeout_detail(const Transfer& transfer,
                            std::string_view reason = "request timeout exceeded") {
-    const std::string& uri = transfer.request_url.empty() ? transfer.locator->resolved.canonical_uri
-                                                          : transfer.request_url;
+    const std::string& uri = transfer.exchange->request_url.empty()
+                                 ? transfer.locator->resolved.canonical_uri
+                                 : transfer.exchange->request_url;
     return concat(redact_url(uri), ": ", reason);
 }
 
@@ -127,10 +128,9 @@ karu_status read_file(os::File& file, const Resolved& resolved, std::uint64_t fi
 
 karu_status read_file_ends(const Resolved& resolved, std::span<std::byte> head,
                            std::span<std::byte> tail, std::uint64_t& size) {
-    std::error_code error;
-    const auto total = std::filesystem::file_size(os::path_from_utf8(resolved.target), error);
-    if (error) {
-        set_error(concat(resolved.target, ": ", error.message()));
+    const auto total = os::file_size(resolved.target);
+    if (!total) {
+        set_error(concat(resolved.target, ": ", total.error().message()));
         return KARU_ERR_IO;
     }
     os::File file;
@@ -138,7 +138,7 @@ karu_status read_file_ends(const Resolved& resolved, std::span<std::byte> head,
         set_error(concat(resolved.target, ": ", opened.message()));
         return KARU_ERR_IO;
     }
-    const std::uint64_t visible = visible_size(resolved, total);
+    const std::uint64_t visible = visible_size(resolved, *total);
     const std::size_t tail_length = at_most(tail.size(), visible);
     karu_status status = read_file(file, resolved, resolved.window_offset,
                                    head.first(at_most(head.size(), visible)));
@@ -201,6 +201,7 @@ Engine::Engine(ConfigSnapshot config)
     for (std::size_t index = 0; index < count; ++index) {
         auto loop = std::make_unique<IoLoop>();
         loop->bit = std::uint64_t{1} << index;
+        loop->random = retry_generator(loop.get());
         loop->limit = concurrency / count + (index < concurrency % count ? 1 : 0);
         loop->multi.reset(curl_multi_init());
         if (!loop->multi)
@@ -295,6 +296,7 @@ std::unique_ptr<BatchCore> Engine::submit(std::span<const Request> requests,
                 requested += part.length;
         }
         batch->pending_parts += plan.immediate.size();
+        batch->spare.resize(batch->pending_parts);
         batch->live_transfers = plan.transfers.size();
         batch->counters.add(batch->counters.transfers, plan.transfers.size());
         batch->counters.add(batch->counters.requested_bytes, requested);
@@ -306,39 +308,53 @@ std::unique_ptr<BatchCore> Engine::submit(std::span<const Request> requests,
     std::deque<std::unique_ptr<Transfer>> ready;
     std::size_t files = 0;
     std::size_t lookups = 0;
-    {
-        std::lock_guard lock(queue_mutex_);
-        for (auto& transfer : plan.transfers) {
-            if (transfer->locator->resolved.backend == Backend::File) {
-                file_queue_.push_back(std::move(transfer));
-                ++files;
-            } else if (backends::cloud_provider(transfer->locator->resolved.backend) != nullptr) {
-                credential_queue_.push_back(std::move(transfer));
-                ++lookups;
-            } else {
-                ready.push_back(std::move(transfer));
+    try {
+        {
+            std::lock_guard lock(queue_mutex_);
+            for (auto& transfer : plan.transfers) {
+                if (transfer->locator->resolved.backend == Backend::File) {
+                    file_queue_.push_back(std::move(transfer));
+                    ++files;
+                } else if (RequestBuilder::needs_credentials(transfer->locator->resolved.backend)) {
+                    credential_queue_.push_back(std::move(transfer));
+                    ++lookups;
+                } else {
+                    ready.push_back(std::move(transfer));
+                }
             }
         }
-    }
-    // Wake only the workers that can take this batch's queued transfers.
-    const auto notify = [](std::condition_variable& cv, std::size_t count, int workers) {
-        if (count >= static_cast<std::size_t>(workers)) {
-            cv.notify_all();
-            return;
+        // Wake only the workers that can take this batch's queued transfers.
+        const auto notify = [](std::condition_variable& cv, std::size_t count, int workers) {
+            if (count >= static_cast<std::size_t>(workers)) {
+                cv.notify_all();
+                return;
+            }
+            for (std::size_t index = 0; index < count; ++index)
+                cv.notify_one();
+        };
+        notify(file_cv_, files, kFileWorkers);
+        notify(credential_cv_, lookups, kCredentialWorkers);
+        if (!ready.empty()) {
+            {
+                std::lock_guard lock(http_mutex_);
+                for (auto& transfer : ready)
+                    http_queue_.push_back(std::move(transfer));
+                http_backlog_.store(http_queue_.size(), std::memory_order_seq_cst);
+            }
+            wake_for_backlog();
         }
-        for (std::size_t index = 0; index < count; ++index)
-            cv.notify_one();
-    };
-    notify(file_cv_, files, kFileWorkers);
-    notify(credential_cv_, lookups, kCredentialWorkers);
-    if (!ready.empty()) {
-        {
-            std::lock_guard lock(http_mutex_);
-            for (auto& transfer : ready)
-                http_queue_.push_back(std::move(transfer));
-            http_backlog_.store(http_queue_.size(), std::memory_order_seq_cst);
+    } catch (...) {
+        // Workers may already hold the queued transfers, so the batch must outlive them.
+        for (auto& transfer : plan.transfers) {
+            if (transfer)
+                discard_transfer(std::move(transfer));
         }
-        wake_for_backlog();
+        for (auto& transfer : ready) {
+            if (transfer)
+                discard_transfer(std::move(transfer));
+        }
+        cancel(*batch);
+        throw;
     }
     return batch;
 }
@@ -383,7 +399,7 @@ void Engine::wake_idle_loop() noexcept {
     }
 }
 
-void Engine::queue_http(std::unique_ptr<Transfer> transfer) {
+void Engine::queue_http(std::unique_ptr<Transfer>&& transfer) {
     {
         std::lock_guard lock(http_mutex_);
         if (stop_.load(std::memory_order_acquire)) {
@@ -434,61 +450,88 @@ void Engine::recycle_handle(IoLoop& loop, Transfer& transfer) noexcept {
     }
 }
 
-void Engine::deliver(Transfer& transfer, karu_status status, const std::string& detail) {
+void Engine::deliver(Transfer& transfer, karu_status status, std::string_view detail) noexcept {
+    const auto delivered = [&transfer](const Part& part) -> std::uint64_t {
+        if (part.relative_offset + part.length <= transfer.received)
+            return part.length;
+        return transfer.received > part.relative_offset ? transfer.received - part.relative_offset
+                                                        : 0;
+    };
+    if (status == KARU_OK && !transfer.scratch.empty()) {
+        for (const Part& part : transfer.parts) {
+            std::memcpy(part.buffer, transfer.scratch.data() + part.relative_offset,
+                        static_cast<std::size_t>(delivered(part)));
+        }
+    }
+
+    BatchCore& batch = *transfer.batch;
+    std::lock_guard lock(batch.mutex);
     for (Part& part : transfer.parts) {
-        Completion completion{
+        Completion& completion = batch.claim();
+        completion = Completion{
             .tag = part.tag,
             .status = status,
+            .got = status == KARU_OK ? delivered(part) : 0,
             .buffer = part.buffer,
             .owned_buffer = std::move(part.owned_buffer),
-            .detail = detail,
+            .detail = {},
         };
-        if (status == KARU_OK) {
-            const std::uint64_t part_end = part.relative_offset + part.length;
-            if (part_end > transfer.received) {
+        // Without memory for the text, the status still reaches the caller.
+        try {
+            if (status == KARU_OK && completion.got < part.length) {
                 completion.status = KARU_ERR_RANGE;
-                completion.got = transfer.received > part.relative_offset
-                                     ? transfer.received - part.relative_offset
-                                     : 0;
                 completion.detail =
                     concat(shown_uri(transfer.locator->resolved), ": object ended at byte ",
                            transfer.offset + transfer.received, " while reading [",
                            transfer.offset + part.relative_offset, ", +", part.length, ")");
             } else {
-                completion.got = part.length;
+                completion.detail = detail;
             }
-            if (completion.got > 0 && !transfer.scratch.empty()) {
-                std::memcpy(part.buffer, transfer.scratch.data() + part.relative_offset,
-                            static_cast<std::size_t>(completion.got));
-            }
+        } catch (const std::bad_alloc&) {
         }
-        transfer.batch->push(std::move(completion));
+        if (batch.pending_parts > 0)
+            --batch.pending_parts;
     }
+    batch.cv.notify_all();
 }
 
-void Engine::finish_transfer(std::unique_ptr<Transfer> transfer, karu_status status,
-                             std::string detail) {
-    BatchCore* batch = transfer->batch;
+void Engine::finish_transfer(std::unique_ptr<Transfer>&& transfer, karu_status status,
+                             std::string_view detail) noexcept {
+    std::unique_ptr<Transfer> finished = std::move(transfer);
+    BatchCore* batch = finished->batch;
     // Publish completions before dropping the last live transfer. A waiter may
     // destroy the batch as soon as transfer_finished() reaches zero.
     // The consumer must see the final count when it receives the last result.
     batch->counters.add(batch->counters.transfers_finished, 1);
-    deliver(*transfer, status, detail);
-    transfer.reset();
+    deliver(*finished, status, detail);
+    finished.reset();
     batch->transfer_finished();
 }
 
-void Engine::start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer, bool prepared) {
+void Engine::finish_transfer(std::unique_ptr<Transfer>&& transfer, karu_status status,
+                             std::string_view context, std::string_view cause) noexcept {
+    std::string detail;
+    try {
+        detail = concat(context, cause);
+    } catch (...) {
+        finish_transfer(std::move(transfer), status, cause);
+        return;
+    }
+    finish_transfer(std::move(transfer), status, detail);
+}
+
+void Engine::start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer,
+                            bool prepared) noexcept {
     try {
         if (prepared) {
-            if (transfer->deadline.expired()) {
+            if (transfer->exchange->deadline.expired()) {
                 const std::string detail = timeout_detail(*transfer);
                 finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
                 return;
             }
         } else {
-            transfer->deadline.start(options_.request_timeout_seconds);
-            if (transfer->deadline.expired()) {
+            transfer->exchange->deadline.start(options_.request_timeout_seconds);
+            if (transfer->exchange->deadline.expired()) {
                 const std::string detail = timeout_detail(*transfer);
                 finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
                 return;
@@ -499,45 +542,44 @@ void Engine::start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer, bo
                 return;
             }
 
-            if (transfer->region_hint.empty())
-                transfer->region_hint = request_builder_.known_region(*transfer->locator);
-            const bool cloud =
-                backends::cloud_provider(transfer->locator->resolved.backend) != nullptr;
-            if (cloud && !transfer->credentials_ready) {
-                finish_transfer(std::move(transfer), KARU_ERR_INVALID,
-                                "internal error: cloud request has no resolved credentials");
-                return;
-            }
-            const std::uint64_t first = transfer->offset + transfer->resumed;
-            const std::uint64_t length = transfer->length - transfer->resumed;
+            if (transfer->exchange->region_hint.empty())
+                transfer->exchange->region_hint = request_builder_.known_region(*transfer->locator);
+            const bool with_credentials =
+                RequestBuilder::needs_credentials(transfer->locator->resolved.backend);
+            // credential_loop() resolves these transfers before queue_http().
+            assert(!with_credentials || transfer->exchange->credentials_ready);
+            const std::uint64_t first = transfer->offset + transfer->exchange->resumed;
+            const std::uint64_t length = transfer->length - transfer->exchange->resumed;
             const std::string_view pin = transport::version_pin(*transfer);
-            auto request =
-                cloud ? request_builder_.materialize(*transfer->locator, transfer->credentials,
-                                                     first, length, transfer->region_hint, pin)
-                      : request_builder_.prepare(*transfer->locator, first, length,
-                                                 transfer->region_hint, pin);
+            auto request = with_credentials
+                               ? request_builder_.materialize(
+                                     *transfer->locator, transfer->exchange->credentials, first,
+                                     length, transfer->exchange->region_hint, pin)
+                               : request_builder_.prepare(*transfer->locator, first, length,
+                                                          transfer->exchange->region_hint, pin);
             if (!request) {
                 finish_transfer(std::move(transfer), request.error().status,
-                                std::move(request.error().message));
+                                request.error().message);
                 return;
             }
-            if (transfer->deadline.expired()) {
+            if (transfer->exchange->deadline.expired()) {
                 const std::string detail = timeout_detail(*transfer);
                 finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
                 return;
             }
-            transfer->request_url = std::move(request->url);
-            transfer->request_range = std::move(request->range);
-            transfer->request_headers = std::move(request->headers);
-            transfer->http = std::make_unique<HttpRequestOptions>(std::move(request->http));
+            transfer->exchange->request_url = std::move(request->url);
+            transfer->exchange->request_range = std::move(request->range);
+            transfer->exchange->request_headers = std::move(request->headers);
+            transfer->exchange->http =
+                std::make_unique<HttpRequestOptions>(std::move(request->http));
             if (!request->routing_region.empty())
-                transfer->region_hint = std::move(request->routing_region);
+                transfer->exchange->region_hint = std::move(request->routing_region);
         }
 
         // Wait for the host's first lookup; see HostResolver.
         HostResolver::Entry target;
-        if (transfer->http->proxy.empty())
-            target = resolver_.entry(transfer->request_url);
+        if (transfer->exchange->http->proxy.empty())
+            target = resolver_.entry(transfer->exchange->request_url);
         if (target.waiting) {
             loop.resolving.push_back(std::move(transfer));
             return;
@@ -562,7 +604,7 @@ void Engine::start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer, bo
             finish_transfer(std::move(transfer), KARU_ERR_NOMEM, "curl_easy_init: out of memory");
             return;
         }
-        transfer->http_buffers = std::make_unique<HttpBuffers>();
+        transfer->exchange->http_buffers = std::make_unique<HttpBuffers>();
 
         if (auto configured = transport::configure(*transfer, share_.get(), options_);
             !configured) {
@@ -598,7 +640,7 @@ void Engine::start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer, bo
             if (transfer->easy)
                 curl_multi_remove_handle(loop.multi.get(), transfer->easy.get());
             finish_transfer(std::move(transfer), KARU_ERR_INVALID,
-                            concat("could not prepare request: ", error.what()));
+                            "could not prepare request: ", error.what());
         }
     } catch (...) {
         if (transfer) {
@@ -660,33 +702,36 @@ void Engine::discard_cancelled_http(IoLoop& loop) {
 }
 
 void Engine::io_loop(IoLoop& loop) {
-    std::mt19937 random = retry_generator(&loop);
+    std::mt19937& random = loop.random;
     CURLM* const multi = loop.multi.get();
 
     while (!stop_.load(std::memory_order_acquire)) {
-        take_http(loop);
-        if (loop.cancellation_pending.exchange(false, std::memory_order_acq_rel))
-            discard_cancelled_http(loop);
+        try {
+            take_http(loop);
+            if (loop.cancellation_pending.exchange(false, std::memory_order_acq_rel))
+                discard_cancelled_http(loop);
 
-        const auto now = SteadyClock::now();
-        for (auto iterator = loop.retries.begin(); iterator != loop.retries.end();) {
-            if (iterator->due > now) {
-                ++iterator;
-                continue;
+            const auto now = SteadyClock::now();
+            for (auto iterator = loop.retries.begin(); iterator != loop.retries.end();) {
+                if (iterator->due > now) {
+                    ++iterator;
+                    continue;
+                }
+                loop.pending.push_back(std::move(iterator->transfer));
+                iterator = loop.retries.erase(iterator);
             }
-            loop.pending.push_back(std::move(iterator->transfer));
-            iterator = loop.retries.erase(iterator);
+        } catch (const std::bad_alloc&) {
+            // A failed push leaves the transfer in its queue for a later pass.
         }
 
-        if (!loop.resolving.empty()) {
-            std::deque<std::unique_ptr<Transfer>> waiting;
-            waiting.swap(loop.resolving);
-            for (auto& transfer : waiting) {
-                if (transfer->batch->is_cancelled())
-                    discard_transfer(std::move(transfer));
-                else
-                    start_transfer(loop, std::move(transfer), true);
-            }
+        // Transfers that wait again go to the back, behind the ones counted here.
+        for (std::size_t waiting = loop.resolving.size(); waiting > 0; --waiting) {
+            auto transfer = std::move(loop.resolving.front());
+            loop.resolving.pop_front();
+            if (transfer->batch->is_cancelled())
+                discard_transfer(std::move(transfer));
+            else
+                start_transfer(loop, std::move(transfer), true);
         }
 
         while (loop.active.size() + loop.resolving.size() < loop.limit && !loop.pending.empty()) {
@@ -707,7 +752,7 @@ void Engine::io_loop(IoLoop& loop) {
                 auto transfer = std::move(iterator->second);
                 iterator = loop.active.erase(iterator);
                 finish_transfer(std::move(transfer), KARU_ERR_NETWORK,
-                                concat("curl_multi_perform: ", curl_multi_strerror(performed)));
+                                "curl_multi_perform: ", curl_multi_strerror(performed));
             }
         }
 
@@ -727,8 +772,8 @@ void Engine::io_loop(IoLoop& loop) {
             // Publish the free slot before delivering the completion.
             publish_occupied(loop);
 
-            if (transfer->http_status == 0) {
-                curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &transfer->http_status);
+            if (transfer->exchange->http_status == 0) {
+                curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &transfer->exchange->http_status);
             }
             {
                 BatchCounters& counters = transfer->batch->counters;
@@ -737,87 +782,104 @@ void Engine::io_loop(IoLoop& loop) {
                     connects > 0) {
                     counters.add(counters.new_connections, static_cast<std::uint64_t>(connects));
                 }
-                if (transfer->http_status == 429 || transfer->http_status == 503)
+                if (transfer->exchange->http_status == 429 ||
+                    transfer->exchange->http_status == 503)
                     counters.add(counters.throttled, 1);
             }
-            if (transport::succeeded(*transfer, result)) {
-                recycle_handle(loop, *transfer);
-                finish_transfer(std::move(transfer), KARU_OK);
-                continue;
-            }
-
-            if (transfer->deadline.expired()) {
-                const std::string detail = timeout_detail(*transfer);
-                recycle_handle(loop, *transfer);
-                finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
-                continue;
-            }
-
-            if (transfer->response_region.empty() &&
-                transfer->locator->resolved.backend == Backend::S3) {
-                transfer->response_region = transport::detail::s3_region(std::string_view(
-                    transfer->http_buffers->error_body.data(), transfer->error_body_size));
-            }
-            if (!transfer->region_retried &&
-                backends::valid_aws_region(transfer->response_region) &&
-                transfer->response_region != transfer->region_hint &&
-                transfer->locator->resolved.backend == Backend::S3) {
-                // The region is part of SigV4, so rebuild and sign the request.
-                transfer->region_hint = transfer->response_region;
-                request_builder_.remember_region(*transfer->locator, transfer->response_region);
-                transfer->region_retried = true;
-                recycle_handle(loop, *transfer);
-                loop.pending.push_front(std::move(transfer));
-                continue;
-            }
-
-            if (!transfer->credentials_retried &&
-                transport::detail::credentials_expired(*transfer)) {
-                // Authentication failures get one fresh lookup outside the
-                // ordinary retry budget.
-                request_builder_.invalidate_credentials(*transfer->locator);
-                transfer->batch->counters.add(transfer->batch->counters.credential_refreshes, 1);
-                transfer->credentials_retried = true;
-                transfer->credentials = {};
-                transfer->credentials_ready = false;
-                recycle_handle(loop, *transfer);
-                {
-                    std::lock_guard lock(queue_mutex_);
-                    credential_queue_.push_front(std::move(transfer));
+            // Every push below leaves the transfer here when it throws.
+            try {
+                if (transport::succeeded(*transfer, result)) {
+                    recycle_handle(loop, *transfer);
+                    finish_transfer(std::move(transfer), KARU_OK);
+                    continue;
                 }
-                credential_cv_.notify_one();
-                continue;
-            }
 
-            if (transport::unreachable(result))
-                ++transfer->unreachable_attempts;
-            if (transfer->attempt + 1 < options_.max_attempts &&
-                transfer->unreachable_attempts < transport::kUnreachableAttempts &&
-                transport::retryable(*transfer, result)) {
-                ++transfer->attempt;
-                BatchCounters& counters = transfer->batch->counters;
-                counters.add(counters.retries, 1);
-                const std::uint64_t kept = transfer->resumed;
-                transport::plan_resume(*transfer);
-                if (transfer->resumed > kept)
-                    counters.add(counters.resumed, 1);
-                const auto delay = transport::detail::retry_delay(transfer->attempt,
-                                                                  transfer->retry_after, random);
-                if (!transfer->deadline.can_wait_for(delay)) {
-                    const std::string detail = timeout_detail(
-                        *transfer, "request timeout leaves no time for another attempt");
+                if (transfer->exchange->deadline.expired()) {
+                    const std::string detail = timeout_detail(*transfer);
                     recycle_handle(loop, *transfer);
                     finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
                     continue;
                 }
-                recycle_handle(loop, *transfer);
-                loop.retries.push_back(Retry{SteadyClock::now() + delay, std::move(transfer)});
-                continue;
-            }
 
-            transport::Failure failed = transport::failure(*transfer, result);
-            recycle_handle(loop, *transfer);
-            finish_transfer(std::move(transfer), failed.status, std::move(failed.detail));
+                if (transfer->exchange->response_region.empty() &&
+                    transfer->locator->resolved.backend == Backend::S3) {
+                    transfer->exchange->response_region = transport::detail::s3_region(
+                        std::string_view(transfer->exchange->http_buffers->error_body.data(),
+                                         transfer->exchange->error_body_size));
+                }
+                if (!transfer->exchange->region_retried &&
+                    backends::valid_aws_region(transfer->exchange->response_region) &&
+                    transfer->exchange->response_region != transfer->exchange->region_hint &&
+                    transfer->locator->resolved.backend == Backend::S3) {
+                    // The region is part of SigV4, so rebuild and sign the request.
+                    transfer->exchange->region_hint = transfer->exchange->response_region;
+                    request_builder_.remember_region(*transfer->locator,
+                                                     transfer->exchange->response_region);
+                    transfer->exchange->region_retried = true;
+                    recycle_handle(loop, *transfer);
+                    loop.pending.push_front(std::move(transfer));
+                    continue;
+                }
+
+                if (!transfer->exchange->credentials_retried &&
+                    transport::detail::credentials_expired(*transfer)) {
+                    // Authentication failures get one fresh lookup outside the
+                    // ordinary retry budget.
+                    request_builder_.invalidate_credentials(
+                        *transfer->locator, transfer->exchange->credentials.generation);
+                    transfer->batch->counters.add(transfer->batch->counters.credential_refreshes,
+                                                  1);
+                    transfer->exchange->credentials_retried = true;
+                    transfer->exchange->credentials = {};
+                    transfer->exchange->credentials_ready = false;
+                    recycle_handle(loop, *transfer);
+                    {
+                        std::lock_guard lock(queue_mutex_);
+                        credential_queue_.push_front(std::move(transfer));
+                    }
+                    credential_cv_.notify_one();
+                    continue;
+                }
+
+                if (transport::unreachable(result))
+                    ++transfer->exchange->unreachable_attempts;
+                if (transfer->exchange->attempt + 1 < options_.max_attempts &&
+                    transfer->exchange->unreachable_attempts < transport::kUnreachableAttempts &&
+                    transport::retryable(*transfer, result)) {
+                    ++transfer->exchange->attempt;
+                    BatchCounters& counters = transfer->batch->counters;
+                    counters.add(counters.retries, 1);
+                    const std::uint64_t kept = transfer->exchange->resumed;
+                    transport::plan_resume(*transfer);
+                    if (transfer->exchange->resumed > kept)
+                        counters.add(counters.resumed, 1);
+                    const auto delay = transport::detail::retry_delay(
+                        transfer->exchange->attempt, transfer->exchange->retry_after, random);
+                    if (!transfer->exchange->deadline.can_wait_for(delay)) {
+                        const std::string detail = timeout_detail(
+                            *transfer, "request timeout leaves no time for another attempt");
+                        recycle_handle(loop, *transfer);
+                        finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
+                        continue;
+                    }
+                    recycle_handle(loop, *transfer);
+                    loop.retries.emplace_back(SteadyClock::now() + delay, std::move(transfer));
+                    continue;
+                }
+
+                transport::Failure failed = transport::failure(*transfer, result);
+                recycle_handle(loop, *transfer);
+                finish_transfer(std::move(transfer), failed.status, failed.detail);
+            } catch (const std::bad_alloc&) {
+                finish_transfer(std::move(transfer), KARU_ERR_NOMEM,
+                                "out of memory completing request");
+            } catch (const std::exception& error) {
+                finish_transfer(std::move(transfer), KARU_ERR_INVALID,
+                                "could not complete request: ", error.what());
+            } catch (...) {
+                finish_transfer(std::move(transfer), KARU_ERR_INVALID,
+                                "could not complete request: unknown C++ exception");
+            }
         }
 
         publish_occupied(loop);
@@ -899,45 +961,58 @@ void Engine::file_loop() {
             file_queue_.pop_front();
         }
 
-        const std::string& path = transfer->locator->resolved.target;
-        if (transfer->batch->is_cancelled()) {
-            discard_transfer(std::move(transfer));
-            continue;
-        }
-        if (!transport::ensure_sink(*transfer)) {
-            finish_transfer(std::move(transfer), KARU_ERR_NOMEM,
-                            concat(path, ": out of memory staging the read"));
-            continue;
-        }
-
-        os::File file;
-        if (const std::error_code error = file.open(path)) {
-            finish_transfer(std::move(transfer), KARU_ERR_IO, concat(path, ": ", error.message()));
-            continue;
-        }
-
-        std::string failure;
-        while (transfer->received < transfer->length && !transfer->batch->is_cancelled()) {
-            const auto read =
-                file.read_at(transfer->sink + transfer->received,
-                             static_cast<std::size_t>(transfer->length - transfer->received),
-                             transfer->offset + transfer->received);
-            if (!read) {
-                failure = concat(path, ": ", read.error().message());
-                break;
+        try {
+            const std::string& path = transfer->locator->resolved.target;
+            if (transfer->batch->is_cancelled()) {
+                discard_transfer(std::move(transfer));
+                continue;
             }
-            if (*read == 0)
-                break;
-            transfer->received += *read;
-        }
+            if (!transport::ensure_sink(*transfer)) {
+                finish_transfer(std::move(transfer), KARU_ERR_NOMEM,
+                                concat(path, ": out of memory staging the read"));
+                continue;
+            }
 
-        transfer->batch->counters.add(transfer->batch->counters.received_bytes, transfer->received);
-        if (transfer->batch->is_cancelled()) {
-            discard_transfer(std::move(transfer));
-        } else if (!failure.empty()) {
-            finish_transfer(std::move(transfer), KARU_ERR_IO, std::move(failure));
-        } else {
-            finish_transfer(std::move(transfer), KARU_OK);
+            os::File file;
+            if (const std::error_code error = file.open(path)) {
+                finish_transfer(std::move(transfer), KARU_ERR_IO,
+                                concat(path, ": ", error.message()));
+                continue;
+            }
+
+            std::string failure;
+            while (transfer->received < transfer->length && !transfer->batch->is_cancelled()) {
+                const auto read =
+                    file.read_at(transfer->sink + transfer->received,
+                                 static_cast<std::size_t>(transfer->length - transfer->received),
+                                 transfer->offset + transfer->received);
+                if (!read) {
+                    failure = concat(path, ": ", read.error().message());
+                    break;
+                }
+                if (*read == 0)
+                    break;
+                transfer->received += *read;
+            }
+
+            transfer->batch->counters.add(transfer->batch->counters.received_bytes,
+                                          transfer->received);
+            if (transfer->batch->is_cancelled()) {
+                discard_transfer(std::move(transfer));
+            } else if (!failure.empty()) {
+                finish_transfer(std::move(transfer), KARU_ERR_IO, failure);
+            } else {
+                finish_transfer(std::move(transfer), KARU_OK);
+            }
+        } catch (const std::bad_alloc&) {
+            finish_transfer(std::move(transfer), KARU_ERR_NOMEM,
+                            "out of memory reading a local file");
+        } catch (const std::exception& error) {
+            finish_transfer(std::move(transfer), KARU_ERR_IO,
+                            "could not read a local file: ", error.what());
+        } catch (...) {
+            finish_transfer(std::move(transfer), KARU_ERR_IO,
+                            "could not read a local file: unknown C++ exception");
         }
     }
 }
@@ -963,33 +1038,33 @@ void Engine::credential_loop() {
             continue;
         }
 
-        transfer->deadline.start(options_.request_timeout_seconds);
+        transfer->exchange->deadline.start(options_.request_timeout_seconds);
         try {
             auto credentials = request_builder_.resolve_credentials(*transfer->locator);
             if (!credentials) {
                 finish_transfer(std::move(transfer), credentials.error().status,
-                                std::move(credentials.error().message));
+                                credentials.error().message);
                 continue;
             }
             if (transfer->batch->is_cancelled()) {
                 discard_transfer(std::move(transfer));
                 continue;
             }
-            if (transfer->deadline.expired()) {
+            if (transfer->exchange->deadline.expired()) {
                 const std::string detail = timeout_detail(*transfer);
                 finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
                 continue;
             }
 
-            transfer->credentials = std::move(*credentials);
-            transfer->credentials_ready = true;
+            transfer->exchange->credentials = std::move(*credentials);
+            transfer->exchange->credentials_ready = true;
             queue_http(std::move(transfer));
         } catch (const std::bad_alloc&) {
             finish_transfer(std::move(transfer), KARU_ERR_NOMEM,
                             "out of memory resolving credentials");
         } catch (const std::exception& error) {
             finish_transfer(std::move(transfer), KARU_ERR_CREDENTIALS,
-                            concat("could not resolve credentials: ", error.what()));
+                            "could not resolve credentials: ", error.what());
         } catch (...) {
             finish_transfer(std::move(transfer), KARU_ERR_CREDENTIALS,
                             "could not resolve credentials: unknown C++ exception");
@@ -1070,13 +1145,12 @@ karu_status Engine::object_info(const Locator& locator, std::uint64_t& size, std
     etag.clear();
 
     if (resolved.backend == Backend::File) {
-        std::error_code error;
-        const auto total = std::filesystem::file_size(os::path_from_utf8(resolved.target), error);
-        if (error) {
-            set_error(concat(resolved.target, ": ", error.message()));
+        const auto total = os::file_size(resolved.target);
+        if (!total) {
+            set_error(concat(resolved.target, ": ", total.error().message()));
             return KARU_ERR_IO;
         }
-        size = visible_size(resolved, total);
+        size = visible_size(resolved, *total);
         return KARU_OK;
     }
 

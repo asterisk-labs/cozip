@@ -3,6 +3,7 @@
 #include "../text.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdlib>
 #include <limits>
 #include <optional>
@@ -53,6 +54,8 @@ std::optional<ValidatedRequest> validate(const Request& request, std::string& er
         return std::nullopt;
     }
     const auto absolute = resolved.window_offset + request.offset;
+    // convert_requests() in karu.cpp rejects empty requests.
+    assert(request.length > 0);
     if (request.length - 1 > std::numeric_limits<std::uint64_t>::max() - absolute) {
         error = range_error(request, "overflows its end offset");
         return std::nullopt;
@@ -136,6 +139,8 @@ TransferPlan plan_transfers(BatchCore& batch, std::span<const Request> requests,
         transfer->offset = head.absolute_offset;
         transfer->length = head.request->length;
         transfer->if_match = head.request->if_match;
+        if (head.request->locator->resolved.backend != Backend::File)
+            transfer->exchange = std::make_unique<HttpExchange>();
         Part first_part{};
         first_part.length = head.request->length;
         first_part.buffer = head.request->buffer;

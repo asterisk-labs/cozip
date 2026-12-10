@@ -8,6 +8,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 struct karu_client {
     explicit karu_client(karu::ConfigSnapshot snapshot)
@@ -26,17 +27,26 @@ struct karu_client {
 
     std::shared_ptr<karu::Engine> acquire_engine() {
         const int process = karu::os::pid();
-        const int owner = owner_pid.load(std::memory_order_acquire);
+        int owner = owner_pid.load(std::memory_order_acquire);
         if (owner != 0 && owner != process) {
-            // The inherited mutex may have been held by a vanished thread.
-            // Allocate replacements before abandoning the child-only copies.
-            auto fresh_mutex = std::make_unique<std::mutex>();
-            auto fresh_engine = std::make_unique<std::shared_ptr<karu::Engine>>();
-            static_cast<void>(mutex.release());
-            static_cast<void>(engine.release());
-            mutex = std::move(fresh_mutex);
-            engine = std::move(fresh_engine);
-            owner_pid.store(0, std::memory_order_release);
+            if (owner != kReplacing) {
+                // The inherited mutex may have been held by a vanished thread.
+                // Allocate replacements before abandoning the child-only copies.
+                auto fresh_mutex = std::make_unique<std::mutex>();
+                auto fresh_engine = std::make_unique<std::shared_ptr<karu::Engine>>();
+                // Without a usable mutex, the first thread to claim the inherited
+                // copies replaces them and the child's other threads wait for it.
+                if (owner_pid.compare_exchange_strong(owner, kReplacing,
+                                                      std::memory_order_acquire)) {
+                    static_cast<void>(mutex.release());
+                    static_cast<void>(engine.release());
+                    mutex = std::move(fresh_mutex);
+                    engine = std::move(fresh_engine);
+                    owner_pid.store(0, std::memory_order_release);
+                }
+            }
+            while (owner_pid.load(std::memory_order_acquire) == kReplacing)
+                std::this_thread::yield();
         }
         std::lock_guard lock(*mutex);
         if (!*engine) {
@@ -50,6 +60,7 @@ struct karu_client {
     std::unique_ptr<std::mutex> mutex;
     std::unique_ptr<std::shared_ptr<karu::Engine>> engine;
     std::atomic<int> owner_pid{0};
+    static constexpr int kReplacing = -1;
 };
 
 #endif

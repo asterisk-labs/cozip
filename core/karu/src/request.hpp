@@ -46,6 +46,7 @@ struct PreparedRequest {
     std::string range;
     HttpRequestOptions http;
     std::string routing_region;
+    std::uint64_t credential_generation = 0;
 };
 
 struct RequestError {
@@ -67,6 +68,8 @@ struct ProviderCredentials {
 
 struct ResolvedCredentials {
     std::optional<ProviderCredentials> value;
+    // The CredentialCache load that produced value, 0 when it was not cached.
+    std::uint64_t generation = 0;
 };
 
 } // namespace karu

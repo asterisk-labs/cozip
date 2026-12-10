@@ -68,7 +68,7 @@ freely, subject to the following restrictions:
 
 Jean-loup Gailly        Mark Adler
 jloup@gzip.org          madler@alumni.caltech.edu
-3. karu 0.5.1
+3. karu 0.6.2
 
 Source:  https://github.com/asterisk-labs/karu
 Files:   r/src/karu/include/*, r/src/karu/src/*

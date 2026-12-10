@@ -127,7 +127,10 @@ client's life.
 without it, `https://objects.example.test/bucket/key`. Virtual hosting is on by
 default for AWS itself and off for a custom endpoint. Buckets with a dot in the
 name also default to path style, because AWS's wildcard certificate does not
-match them. Setting `AWS_VIRTUAL_HOSTING` explicitly overrides both defaults.
+match them, and so do legacy names that are not valid host names (upper case,
+underscores). Setting `AWS_VIRTUAL_HOSTING` explicitly overrides both defaults;
+`AWS_VIRTUAL_HOSTING=YES` with a bucket that is not a valid host name fails with
+`KARU_ERR_CONFIG`.
 
 ## Source Cooperative
 

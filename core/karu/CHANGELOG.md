@@ -4,6 +4,83 @@ Notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-07
+
+### Added
+
+- `make fuzz` builds libFuzzer targets for the URI, HTTP header, credential
+  response and INI parsers with `KARU_FUZZ`, and CI runs each for 60 seconds.
+- A test fails every allocation of a batch in turn, on the submitting thread and
+  on the workers, and checks that each one reaches the caller as `KARU_ERR_NOMEM`
+  and leaves the client usable.
+
+### Fixed
+
+- On Windows, local files and download destinations whose path reaches 260 characters
+  open through the `\\?\` form instead of failing with "The system cannot find the path
+  specified".
+
+## [0.6.1] - 2026-11-30
+
+### Fixed
+
+- A `credential_process` `Expiration` that is not an ISO 8601 time fails with
+  `KARU_ERR_CREDENTIALS` instead of keeping the credentials as if they never expired.
+
+## [0.6.0] - 2026-11-30
+
+### Added
+
+- GCS `external_account` files send `credential_source.headers` with a URL subject
+  token request, as written by google-github-actions/auth.
+- Hugging Face revisions can contain `/` when written as `%2F`, for example
+  `hf://datasets/org/repo@refs%2Fpr%2F1/file`.
+
+### Changed
+
+- `file://` accepts only an empty or `localhost` authority and percent-decodes its path.
+- Bucket, container and account names that contain URL delimiters, spaces or control
+  characters fail at resolve time. S3 puts a bucket in the host only when it is a valid
+  host name; with `AWS_VIRTUAL_HOSTING=YES` any other bucket fails with
+  `KARU_ERR_CONFIG`. Azure account names and endpoint suffixes are checked before they
+  become the host.
+- Hugging Face owner and repository names follow the Hub's naming rules.
+- Responses other than 200 and 206 to a range request fail with `KARU_ERR_HTTP`.
+  HTTP 501 and 505 are no longer retried.
+- C++ runtime and system errors map to `KARU_ERR_IO`, or `KARU_ERR_NOMEM` when no thread
+  can be started, instead of `KARU_ERR_INVALID`. `KARU_ERR_UNSUPPORTED` now reads
+  "unsupported operation".
+- Credential errors name the source and quote the server's error code and description.
+  A failing `credential_process` reports the first line of its stderr. URLs in quoted
+  text are redacted.
+- The Hugging Face token file is read on a credential worker instead of the I/O thread.
+- A submitted local range holds about 330 bytes until it completes, down from about
+  1 KiB, and planning a batch of them takes about half as long.
+
+### Fixed
+
+- Block cross-origin redirects whose status line has no reason phrase when
+  `KARU_HTTP_HEADERS` is set.
+- Signed Azure and GCS `Date` headers no longer follow the process locale, which made
+  every request fail with 403 after `setlocale()` under a non-English locale.
+- Reject `/vsisubfile/` windows whose end overflows. `karu_client_read_ends` could
+  return bytes from a wrapped offset.
+- Paths that are not valid UTF-8 fail with an error on Windows instead of aborting the
+  host process. Worker threads report exceptions and out-of-memory errors as read
+  failures instead of terminating.
+- Fix a use after free and a hang when a batch submission runs out of memory.
+- Option names and header values are folded and trimmed in ASCII regardless of locale.
+- Read the environment and credential files under non-ASCII Windows profile paths.
+- Local reads and writes larger than 2 GiB work on macOS.
+- A 206 body shorter than its `Content-Range` is retried and explained.
+- A burst of authentication failures triggers one credential reload instead of one per
+  request. The custom credential cache is pruned and bounded.
+- Clamp token lifetimes from credential servers, read `external_account` files by
+  top-level key, and treat an unparsable STS or GCS expiration as an error.
+- On Windows, files Karu opens are no longer inherited by child processes, and a
+  credential helper inherits only its own pipes and stdin.
+- A forked child no longer races when two threads start reading at once.
+
 ## [0.5.1] - 2026-11-29
 
 ### Changed
@@ -163,7 +240,10 @@ Notable user-visible changes are recorded here.
 
 First public release.
 
-[Unreleased]: https://github.com/asterisk-labs/karu/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/asterisk-labs/karu/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/asterisk-labs/karu/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/asterisk-labs/karu/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/asterisk-labs/karu/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/asterisk-labs/karu/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/asterisk-labs/karu/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/asterisk-labs/karu/compare/v0.3.0...v0.4.0

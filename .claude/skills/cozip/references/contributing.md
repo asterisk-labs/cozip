@@ -30,7 +30,7 @@ core/
   tests/test_taco.c         C tests, ctest name cozip_taco_c_api
   tests/test_read.c         reader tests, ctest name cozip_read_c_api (COZIP_READER only)
   libzip/ zlib/             vendored libzip 1.11.4 and zlib 1.3.1
-  karu/                     vendored karu 0.5.1 (C++23, libcurl, OpenSSL), a copy of the tag
+  karu/                     vendored karu 0.6.2 (C++23, libcurl, OpenSSL), a copy of the tag
   vcpkg.json triplets/      static curl and OpenSSL for release builds
 python/
   cozip/__init__.py         lazy public names

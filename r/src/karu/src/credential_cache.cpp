@@ -14,6 +14,8 @@ namespace karu {
 namespace {
 
 constexpr std::int64_t kStaticCredentialTtlSeconds = 60;
+// A custom provider picks its own cache_prefix, possibly one per object.
+constexpr std::size_t kMaxEntries = 1024;
 
 template <typename Load>
 std::expected<ProviderCredentials, RequestError> load_credentials(Load&& load) noexcept {
@@ -78,9 +80,18 @@ bool CredentialCache::reusable(const Entry& entry, std::int64_t now) noexcept {
            (entry.credentials.expires_at == 0 || now < entry.credentials.expires_at);
 }
 
+std::uint64_t CredentialCache::store(std::string key, const ProviderCredentials& credentials,
+                                     std::int64_t refresh_at, std::int64_t now) {
+    std::erase_if(entries_, [&](const auto& entry) { return !reusable(entry.second, now); });
+    if (entries_.size() >= kMaxEntries && !entries_.contains(key))
+        entries_.clear();
+    entries_.insert_or_assign(std::move(key), Entry{credentials, refresh_at, ++generation_});
+    return generation_;
+}
+
 std::expected<ProviderCredentials, RequestError>
 CredentialCache::custom(const ConfigSnapshot& config, karu_credentials_kind kind,
-                        std::string_view path) {
+                        std::string_view path, std::uint64_t* generation) {
     const auto callback = config.provider(kind);
     if (!callback)
         return std::unexpected(RequestError{KARU_ERR_CREDENTIALS, {}});
@@ -111,11 +122,16 @@ CredentialCache::custom(const ConfigSnapshot& config, karu_credentials_kind kind
     {
         std::unique_lock lock(mutex_);
         const auto found = find_reusable();
-        if (found != entries_.end())
+        if (found != entries_.end()) {
+            if (generation != nullptr)
+                *generation = found->second.generation;
             return found->second.credentials;
+        }
         if (const auto current = flights_.find(flight_key); current != flights_.end()) {
             auto current_flight = current->second;
             current_flight->ready.wait(lock, [&] { return current_flight->done; });
+            if (generation != nullptr)
+                *generation = current_flight->generation;
             return *current_flight->result;
         }
         flight = std::make_shared<Flight>();
@@ -149,9 +165,9 @@ CredentialCache::custom(const ConfigSnapshot& config, karu_credentials_kind kind
         auto completed = std::move(flight);
         if (refreshed && !refreshed->cache_prefix.empty() && !completed->invalidated) {
             try {
-                entries_.insert_or_assign(
-                    credential_key(family, refreshed->cache_prefix),
-                    Entry{*refreshed, refresh_time(*refreshed, loaded_at, false)});
+                completed->generation =
+                    store(credential_key(family, refreshed->cache_prefix), *refreshed,
+                          refresh_time(*refreshed, loaded_at, false), loaded_at);
             } catch (...) {
                 // A cache insertion must not strand waiters or fail a usable credential load.
             }
@@ -162,24 +178,31 @@ CredentialCache::custom(const ConfigSnapshot& config, karu_credentials_kind kind
         if (current != flights_.end() && current->second == completed)
             flights_.erase(current);
         completed->ready.notify_all();
+        if (generation != nullptr)
+            *generation = completed->generation;
         return *completed->result;
     }
 }
 
 std::expected<ProviderCredentials, RequestError>
 CredentialCache::native(const ConfigSnapshot& config, const backends::CloudProvider& provider,
-                        std::string_view path) {
+                        std::string_view path, std::uint64_t* generation) {
     const std::string key = native_credential_key(config, provider, path);
     const std::int64_t checked_at = now();
     std::shared_ptr<Flight> flight;
     {
         std::unique_lock lock(mutex_);
         const auto found = entries_.find(key);
-        if (found != entries_.end() && reusable(found->second, checked_at))
+        if (found != entries_.end() && reusable(found->second, checked_at)) {
+            if (generation != nullptr)
+                *generation = found->second.generation;
             return found->second.credentials;
+        }
         if (const auto current = flights_.find(key); current != flights_.end()) {
             auto current_flight = current->second;
             current_flight->ready.wait(lock, [&] { return current_flight->done; });
+            if (generation != nullptr)
+                *generation = current_flight->generation;
             return *current_flight->result;
         }
         flight = std::make_shared<Flight>();
@@ -204,8 +227,8 @@ CredentialCache::native(const ConfigSnapshot& config, const backends::CloudProvi
         // must not poison later signed requests.
         if (loaded && present && !completed->invalidated) {
             try {
-                entries_.insert_or_assign(key,
-                                          Entry{*loaded, refresh_time(*loaded, loaded_at, true)});
+                completed->generation =
+                    store(key, *loaded, refresh_time(*loaded, loaded_at, true), loaded_at);
             } catch (...) {
                 // A cache insertion must not strand waiters or fail a usable credential load.
             }
@@ -216,34 +239,45 @@ CredentialCache::native(const ConfigSnapshot& config, const backends::CloudProvi
         if (current != flights_.end() && current->second == completed)
             flights_.erase(current);
         completed->ready.notify_all();
+        if (generation != nullptr)
+            *generation = completed->generation;
         return *completed->result;
     }
 }
 
 void CredentialCache::invalidate(const ConfigSnapshot& config,
                                  const backends::CloudProvider& provider, std::string_view path,
-                                 bool custom) {
+                                 bool custom, std::uint64_t generation) {
     std::unique_lock lock(mutex_);
-    // Mark an in-flight lookup too, otherwise its late result could refill the
-    // entry rejected by the server.
-    if (!custom) {
-        const std::string key = native_credential_key(config, provider, path);
-        entries_.erase(key);
+    // With a known generation, a lookup in flight is the reload a sibling
+    // already started, so it is left alone. Without one, mark it too, otherwise
+    // its late result could refill the entry rejected by the server.
+    const auto drop_flight = [&](const std::string& key) {
+        if (generation != 0)
+            return;
         if (const auto flight = flights_.find(key); flight != flights_.end()) {
             flight->second->invalidated = true;
             flights_.erase(flight);
         }
+    };
+    const auto rejected = [&](const Entry& entry) {
+        return generation == 0 || entry.generation == generation;
+    };
+    if (!custom) {
+        const std::string key = native_credential_key(config, provider, path);
+        if (const auto found = entries_.find(key);
+            found != entries_.end() && rejected(found->second))
+            entries_.erase(found);
+        drop_flight(key);
         return;
     }
 
     const std::string family = credential_family("custom", provider.credentials_kind);
-    if (const auto flight = flights_.find(credential_key(family, path)); flight != flights_.end()) {
-        flight->second->invalidated = true;
-        flights_.erase(flight);
-    }
+    drop_flight(credential_key(family, path));
     for (auto iterator = entries_.begin(); iterator != entries_.end();) {
         if (iterator->first.starts_with(family) &&
-            path_prefix_matches(path, iterator->second.credentials.cache_prefix)) {
+            path_prefix_matches(path, iterator->second.credentials.cache_prefix) &&
+            rejected(iterator->second)) {
             iterator = entries_.erase(iterator);
         } else {
             ++iterator;

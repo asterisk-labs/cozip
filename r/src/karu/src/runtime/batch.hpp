@@ -8,7 +8,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -56,7 +56,9 @@ struct karu_batch {
     karu_batch& operator=(const karu_batch&) = delete;
 
     karu_status next(karu::Completion& out, int timeout_ms);
-    void push(karu::Completion completion);
+    void push(karu::Completion completion) noexcept;
+    // Moves a node from spare to the end of ready. The caller holds mutex.
+    [[nodiscard]] karu::Completion& claim() noexcept;
     void transfer_finished();
     [[nodiscard]] bool is_cancelled() const;
     // An inherited batch has no workers in the child; its mutex may be locked.
@@ -68,7 +70,10 @@ struct karu_batch {
 
     mutable std::mutex mutex;
     std::condition_variable cv;
-    std::deque<karu::Completion> ready;
+    // Submit allocates a node for every part, so workers never allocate to
+    // deliver, and a node is freed once the caller has read it.
+    std::list<karu::Completion> spare;
+    std::list<karu::Completion> ready;
     std::size_t pending_parts = 0;
     std::size_t live_transfers = 0;
     std::atomic<bool> cancelled{false};

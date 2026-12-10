@@ -12,12 +12,14 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <expected>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -47,6 +49,7 @@ struct IoLoop {
     std::atomic<std::size_t> occupied{0};
     Multi multi;
     std::thread thread;
+    std::mt19937 random;
     std::vector<Easy> easy_pool;
     std::deque<std::unique_ptr<Transfer>> pending;
     std::unordered_map<Transfer*, std::unique_ptr<Transfer>> active;
@@ -82,13 +85,21 @@ class Engine {
     void file_loop();
     void credential_loop();
     // `prepared` resumes a transfer that waited for its host's lookup.
-    void start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer, bool prepared = false);
-    void finish_transfer(std::unique_ptr<Transfer> transfer, karu_status status,
-                         std::string detail = {});
-    void deliver(Transfer& transfer, karu_status status, const std::string& detail);
+    void start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer,
+                        bool prepared = false) noexcept;
+    // Takes the transfer by reference, so it stays with the caller if building
+    // `detail` throws.
+    void finish_transfer(std::unique_ptr<Transfer>&& transfer, karu_status status,
+                         std::string_view detail = {}) noexcept;
+    // Prefixes `context` to `cause` when that text can be allocated, else reports
+    // `cause` alone.
+    void finish_transfer(std::unique_ptr<Transfer>&& transfer, karu_status status,
+                         std::string_view context, std::string_view cause) noexcept;
+    void deliver(Transfer& transfer, karu_status status, std::string_view detail) noexcept;
     void discard_transfer(std::unique_ptr<Transfer> transfer) noexcept;
     void discard_cancelled_http(IoLoop& loop);
-    void queue_http(std::unique_ptr<Transfer> transfer);
+    // Leaves the transfer with the caller if queueing throws.
+    void queue_http(std::unique_ptr<Transfer>&& transfer);
     void take_http(IoLoop& loop);
     static void recycle_handle(IoLoop& loop, Transfer& transfer) noexcept;
     void wake_loops() noexcept;

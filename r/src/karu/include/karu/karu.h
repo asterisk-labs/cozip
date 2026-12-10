@@ -48,8 +48,8 @@ typedef enum {
 } karu_status;
 
 KARU_API const char* karu_status_string(karu_status status);
-// Error text is thread-local. Copy it before another failing Karu call on the
-// same thread if it must outlive that call.
+// Error text is thread-local. Every call that returns a karu_status clears it
+// on entry, so copy it before the next such call on the same thread.
 KARU_API const char* karu_last_error(void);
 KARU_API void karu_clear_error(void);
 KARU_API void karu_free(void* ptr);
@@ -81,7 +81,8 @@ KARU_API karu_status karu_config_set_path_option(karu_config* config, const char
 // Credential callbacks run when a request needs credentials and may run
 // concurrently for different paths. They must not re-enter the same client
 // and should bound any I/O they perform; Karu cannot interrupt caller code.
-// Karu copies all returned strings before the callback returns.
+// Karu copies the returned strings right after the callback returns, so they
+// must not point to storage the callback releases before returning.
 typedef enum {
     KARU_CREDENTIALS_AWS = 1,
     KARU_CREDENTIALS_GCS = 2,
@@ -131,7 +132,8 @@ KARU_API int karu_client_max_attempts(const karu_client* client);
 
 typedef struct karu_locator karu_locator;
 
-// Resolves a local path, supported URI, or VSI path.
+// Resolves a local path, supported URI, or VSI path. A file:// URI takes an
+// empty or localhost authority, and its path is percent-decoded.
 KARU_API karu_status karu_resolve(const char* uri, karu_locator** out);
 KARU_API void karu_locator_free(karu_locator* locator);
 KARU_API const char* karu_locator_uri(const karu_locator* locator);
@@ -155,10 +157,7 @@ typedef struct {
     // to require this version; a mismatch returns KARU_ERR_PRECONDITION.
     char etag[256];
 } karu_object_info;
-#define KARU_OBJECT_INFO_INIT                                                                      \
-    {                                                                                              \
-        sizeof(karu_object_info), 0, { 0 }                                                         \
-    }
+#define KARU_OBJECT_INFO_INIT {sizeof(karu_object_info), 0, {0}}
 
 // Probe size and ETag together. This does not validate format metadata
 // supplied by the caller. Unlike karu_client_size, stat probes even a bounded
@@ -202,10 +201,12 @@ typedef struct {
     void* progress_user_data;
 } karu_download_options;
 #define KARU_DOWNLOAD_OPTIONS_INIT                                                                 \
-    {                                                                                              \
-        sizeof(karu_download_options), KARU_DOWNLOAD_CHUNK_SIZE_DEFAULT,                           \
-            KARU_DOWNLOAD_PARALLELISM_DEFAULT, 0, NULL, NULL                                       \
-    }
+    {sizeof(karu_download_options),                                                                \
+     KARU_DOWNLOAD_CHUNK_SIZE_DEFAULT,                                                             \
+     KARU_DOWNLOAD_PARALLELISM_DEFAULT,                                                            \
+     0,                                                                                            \
+     NULL,                                                                                         \
+     NULL}
 
 // Download outcome and aggregate transfer counters. Initialize struct_size to
 // sizeof this struct; fields beyond struct_size are left untouched.
@@ -223,10 +224,7 @@ typedef struct {
     // source did not provide one.
     char etag[256];
 } karu_download_result;
-#define KARU_DOWNLOAD_RESULT_INIT                                                                  \
-    {                                                                                              \
-        sizeof(karu_download_result), 0, 0, 0, 0, 0, 0, 0, 0, { 0 }                                \
-    }
+#define KARU_DOWNLOAD_RESULT_INIT {sizeof(karu_download_result), 0, 0, 0, 0, 0, 0, 0, 0, {0}}
 
 // Downloads the bytes visible through locator into destination. Ranges are
 // fetched through a bounded parallel window and written by offset to a temporary file
@@ -253,7 +251,7 @@ typedef struct {
     uint64_t coalesce_amplification;
 } karu_submit_options;
 #define KARU_SUBMIT_OPTIONS_INIT                                                                   \
-    { sizeof(karu_submit_options), KARU_INHERIT, KARU_INHERIT, KARU_INHERIT, KARU_INHERIT }
+    {sizeof(karu_submit_options), KARU_INHERIT, KARU_INHERIT, KARU_INHERIT, KARU_INHERIT}
 
 typedef struct {
     const karu_locator* locator;
@@ -324,8 +322,7 @@ typedef struct {
     // Credential refreshes triggered by an authentication failure.
     uint64_t credential_refreshes;
 } karu_batch_stats;
-#define KARU_BATCH_STATS_INIT                                                                      \
-    { sizeof(karu_batch_stats), 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+#define KARU_BATCH_STATS_INIT {sizeof(karu_batch_stats), 0, 0, 0, 0, 0, 0, 0, 0, 0}
 
 // Reads independent counters, not an atomic snapshot. May be called while
 // other threads drain the batch, but not concurrently with karu_batch_free.

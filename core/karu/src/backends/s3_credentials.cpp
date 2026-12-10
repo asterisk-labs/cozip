@@ -37,19 +37,6 @@ bool safe_container_endpoint(std::string_view url) {
     return host == "127.0.0.1" || host == "::1" || host == "localhost" || host == "169.254.170.2";
 }
 
-std::optional<std::string> xml_value(std::string_view xml, std::string_view name) {
-    const std::string open = "<" + std::string(name) + ">";
-    const std::string close = "</" + std::string(name) + ">";
-    const std::size_t first = xml.find(open);
-    if (first == std::string_view::npos)
-        return std::nullopt;
-    const std::size_t start = first + open.size();
-    const std::size_t end = xml.find(close, start);
-    return end == std::string_view::npos
-               ? std::nullopt
-               : std::optional(std::string(xml.substr(start, end - start)));
-}
-
 std::expected<ProviderCredentials, RequestError>
 aws_web_identity(const std::string& role, const std::string& token_file, std::string session_name,
                  const std::string& endpoint, const HttpRequestOptions& http) {
@@ -69,18 +56,56 @@ aws_web_identity(const std::string& role, const std::string& token_file, std::st
     if (response->status < 200 || response->status >= 300) {
         return std::unexpected(
             RequestError{KARU_ERR_CREDENTIALS,
-                         concat("AWS web identity exchange returned HTTP ", response->status)});
+                         "AWS web identity exchange returned " + failed_response(*response)});
     }
     ProviderCredentials result;
     result.access_key_id = xml_value(response->body, "AccessKeyId").value_or("");
     result.secret_access_key = xml_value(response->body, "SecretAccessKey").value_or("");
     result.session_token = xml_value(response->body, "SessionToken").value_or("");
-    result.expires_at = iso8601_epoch(xml_value(response->body, "Expiration").value_or(""));
+    if (const auto expiration = xml_value(response->body, "Expiration")) {
+        const auto parsed = iso8601_epoch(*expiration);
+        if (!parsed) {
+            return std::unexpected(RequestError{
+                KARU_ERR_CREDENTIALS, "AWS web identity Expiration is not an ISO 8601 time"});
+        }
+        result.expires_at = *parsed;
+    }
     if (result.access_key_id.empty() || result.secret_access_key.empty() ||
         result.session_token.empty() || result.expires_at <= std::time(nullptr)) {
         return std::unexpected(
             RequestError{KARU_ERR_CREDENTIALS, "AWS web identity response is incomplete"});
     }
+    return result;
+}
+
+std::string metadata_failure(std::string_view step,
+                             const std::expected<HttpResponse, RequestError>& response) {
+    return response ? concat(step, " returned ", failed_response(*response))
+                    : concat(step, ": ", response.error().message);
+}
+
+// IMDSv2. The error names the step that failed.
+std::expected<ProviderCredentials, std::string> instance_metadata(long timeout,
+                                                                  const HttpRequestOptions& http) {
+    constexpr std::string_view roles =
+        "http://169.254.169.254/latest/meta-data/iam/security-credentials/";
+    auto token =
+        credential_request("PUT", "http://169.254.169.254/latest/api/token", {},
+                           {{"X-aws-ec2-metadata-token-ttl-seconds", "21600"}}, timeout, http);
+    if (!token || token->status < 200 || token->status >= 300)
+        return std::unexpected(metadata_failure("IMDS token request", token));
+    const std::vector<Header> headers{{"X-aws-ec2-metadata-token", trim(token->body)}};
+    auto role_name = credential_request("GET", std::string(roles), {}, headers, timeout, http);
+    if (!role_name || role_name->status < 200 || role_name->status >= 300)
+        return std::unexpected(metadata_failure("IMDS role request", role_name));
+    auto response = credential_request("GET", concat(roles, form_encode(trim(role_name->body))), {},
+                                       headers, timeout, http);
+    if (!response || response->status < 200 || response->status >= 300)
+        return std::unexpected(metadata_failure("IMDS credentials request", response));
+    ProviderCredentials result = aws_json_credentials(response->body);
+    if (result.access_key_id.empty() || result.secret_access_key.empty() ||
+        result.session_token.empty() || result.expires_at <= std::time(nullptr))
+        return std::unexpected(std::string("IMDS credentials are incomplete"));
     return result;
 }
 
@@ -171,7 +196,8 @@ std::expected<ProviderCredentials, RequestError> load_aws_credentials(const Conf
             return std::unexpected(response.error());
         if (response->status < 200 || response->status >= 300)
             return std::unexpected(
-                RequestError{KARU_ERR_CREDENTIALS, "AWS container credentials request failed"});
+                RequestError{KARU_ERR_CREDENTIALS, "AWS container credentials endpoint returned " +
+                                                       failed_response(*response)});
         ProviderCredentials result = aws_json_credentials(response->body);
         if (result.access_key_id.empty() || result.secret_access_key.empty() ||
             result.session_token.empty() || result.expires_at <= std::time(nullptr))
@@ -197,31 +223,18 @@ std::expected<ProviderCredentials, RequestError> load_aws_credentials(const Conf
         option_is_true(config.option(path, "AWS_EC2_METADATA_DISABLED", "NO"));
     const bool try_imds =
         !metadata_disabled && (config.discover_default_credentials() || metadata_setting);
-    if (try_imds) {
-        auto token = credential_request("PUT", "http://169.254.169.254/latest/api/token", {},
-                                        {{"X-aws-ec2-metadata-token-ttl-seconds", "21600"}},
-                                        metadata_timeout, config.http_options(path));
-        if (token && token->status >= 200 && token->status < 300) {
-            const std::vector<Header> headers{{"X-aws-ec2-metadata-token", trim(token->body)}};
-            auto role_name = credential_request(
-                "GET", "http://169.254.169.254/latest/meta-data/iam/security-credentials/", {},
-                headers, metadata_timeout, config.http_options(path));
-            if (role_name && role_name->status >= 200 && role_name->status < 300) {
-                const std::string role_url =
-                    "http://169.254.169.254/latest/meta-data/iam/security-credentials/" +
-                    form_encode(trim(role_name->body));
-                auto response = credential_request("GET", role_url, {}, headers, metadata_timeout,
-                                                   config.http_options(path));
-                if (response && response->status >= 200 && response->status < 300) {
-                    ProviderCredentials result = aws_json_credentials(response->body);
-                    if (!result.access_key_id.empty() && !result.secret_access_key.empty() &&
-                        !result.session_token.empty() && result.expires_at > std::time(nullptr))
-                        return result;
-                }
-            }
-        }
-    }
-    return ProviderCredentials{};
+    if (!try_imds)
+        return ProviderCredentials{};
+    auto metadata = instance_metadata(metadata_timeout, config.http_options(path));
+    if (metadata)
+        return std::move(*metadata);
+    // The chain falls through silently, so this is the one place that says
+    // what each source found.
+    const std::string profile_note =
+        "AWS profile '" + profile + (loaded_profile->found ? "' has no keys" : "' was not found");
+    return std::unexpected(RequestError{KARU_ERR_CREDENTIALS,
+                                        concat(path, ": no AWS credentials (", profile_note, "; ",
+                                               metadata.error(), "); ", AWS_CREDENTIALS_REMEDY)});
 }
 
 } // namespace karu::backends

@@ -8,6 +8,8 @@
 namespace karu {
 
 void set_error(std::string_view message) noexcept;
+// Stores "context: message" without allocating, so it can report an allocation failure.
+void set_error(std::string_view context, std::string_view message) noexcept;
 
 void clear_error() noexcept;
 const char* last_error() noexcept;

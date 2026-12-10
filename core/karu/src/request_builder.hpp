@@ -29,8 +29,12 @@ class RequestBuilder {
     prepare(const Locator& locator, std::uint64_t first, std::uint64_t length,
             std::string_view region_hint = {}, std::string_view if_match = {});
 
+    // May read files, run helpers or call metadata services: keep it off the I/O loop.
     [[nodiscard]] std::expected<ResolvedCredentials, RequestError>
     resolve_credentials(const Locator& locator);
+
+    // Whether a request for this backend needs resolve_credentials() first.
+    [[nodiscard]] static bool needs_credentials(Backend backend) noexcept;
 
     [[nodiscard]] std::expected<PreparedRequest, RequestError>
     materialize(const Locator& locator, const ResolvedCredentials& credentials, std::uint64_t first,
@@ -42,7 +46,8 @@ class RequestBuilder {
     prepare_suffix(const Locator& locator, std::uint64_t length, std::string_view region_hint = {},
                    std::string_view if_match = {});
 
-    void invalidate_credentials(const Locator& locator);
+    // generation is the one the rejected request was signed with.
+    void invalidate_credentials(const Locator& locator, std::uint64_t generation);
 
     // Cache S3 regions by endpoint and bucket for this client.
     [[nodiscard]] std::string known_region(const Locator& locator);

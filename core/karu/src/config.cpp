@@ -1,24 +1,22 @@
 #include "config.hpp"
 
 #include "config_options.hpp"
+#include "text.hpp"
+#include "uri.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace karu {
 namespace {
-
-std::string uppercase(std::string_view input) {
-    std::string result(input);
-    std::ranges::transform(result, result.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-    return result;
-}
 
 template <typename Integer>
 std::expected<Integer, std::string> parse_integer(std::string_view name, std::string_view text,
@@ -28,26 +26,34 @@ std::expected<Integer, std::string> parse_integer(std::string_view name, std::st
     if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || value < minimum ||
         value > maximum) {
         return std::unexpected(std::string(name) + " must be an integer in [" +
-                               std::to_string(minimum) + ", " + std::to_string(maximum) + "]");
+                               std::to_string(minimum) + ", " + std::to_string(maximum) +
+                               "], not '" + std::string(text) + "'");
     }
     return value;
 }
 
-std::string trim_text(std::string_view value) {
-    const auto whitespace = [](unsigned char c) { return std::isspace(c) != 0; };
-    std::size_t first = 0;
-    std::size_t last = value.size();
-    while (first < last && whitespace(static_cast<unsigned char>(value[first])))
-        ++first;
-    while (last > first && whitespace(static_cast<unsigned char>(value[last - 1])))
-        --last;
-    return std::string(value.substr(first, last - first));
-}
-
-std::string lower_text(std::string value) {
-    std::ranges::transform(value, value.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return value;
+// Values are kept as UTF-8. On Windows getenv returns them in the ANSI code
+// page, so they are read wide and converted.
+std::string environment(const char* name) {
+#ifdef _WIN32
+    const std::string_view narrow(name);
+    const std::wstring wide_name(narrow.begin(), narrow.end());
+    const wchar_t* value = _wgetenv(wide_name.c_str());
+    if (value == nullptr || *value == L'\0')
+        return {};
+    const std::wstring_view wide(value);
+    const int length = static_cast<int>(wide.size());
+    const int size =
+        WideCharToMultiByte(CP_UTF8, 0, wide.data(), length, nullptr, 0, nullptr, nullptr);
+    if (size <= 0)
+        return {};
+    std::string result(static_cast<std::size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), length, result.data(), size, nullptr, nullptr);
+    return result;
+#else
+    const char* value = std::getenv(name);
+    return value == nullptr ? std::string() : std::string(value);
+#endif
 }
 
 // Defer malformed-header errors to request construction.
@@ -56,21 +62,21 @@ std::vector<ConfiguredHeader> parse_configured_headers(std::string_view text) {
     std::size_t start = 0;
     while (start < text.size()) {
         const std::size_t end = text.find_first_of("\r\n", start);
-        const std::string line = trim_text(text.substr(
+        const std::string_view line = trim_ascii(text.substr(
             start, end == std::string_view::npos ? std::string_view::npos : end - start));
         if (!line.empty()) {
             const std::size_t colon = line.find(':');
-            if (colon == std::string::npos || colon == 0) {
+            if (colon == std::string_view::npos || colon == 0) {
                 result.push_back(ConfiguredHeader{
                     .name = {}, .lowercase_name = {}, .value = {}, .malformed = true});
                 break;
             }
-            std::string name = trim_text(std::string_view(line).substr(0, colon));
-            std::string lowercase_name = lower_text(name);
+            std::string name(trim_ascii(line.substr(0, colon)));
+            std::string lowercase_name = ascii_lower(name);
             result.push_back(
                 ConfiguredHeader{.name = std::move(name),
                                  .lowercase_name = std::move(lowercase_name),
-                                 .value = trim_text(std::string_view(line).substr(colon + 1)),
+                                 .value = std::string(trim_ascii(line.substr(colon + 1))),
                                  .malformed = false});
         }
         if (end == std::string_view::npos)
@@ -96,14 +102,14 @@ bool known_option(std::string_view canonical) {
 }
 
 bool valid_boolean(std::string_view value) {
-    const std::string normalized = uppercase(value);
+    const std::string normalized = ascii_upper(value);
     return normalized == "YES" || normalized == "NO" || normalized == "TRUE" ||
            normalized == "FALSE" || normalized == "ON" || normalized == "OFF" ||
            normalized == "1" || normalized == "0";
 }
 
 bool valid_http_version(std::string_view value) {
-    const std::string normalized = uppercase(value);
+    const std::string normalized = ascii_upper(value);
     return normalized == "AUTO" || normalized == "1.1" || normalized == "2" ||
            normalized == "2TLS" || normalized == "2PRIOR_KNOWLEDGE";
 }
@@ -161,7 +167,7 @@ std::expected<void, std::string> validate_values(const OptionMap& values) {
         }
     }
     if (const std::string* value = find(values, "AWS_REQUEST_PAYER");
-        value != nullptr && uppercase(*value) != "REQUESTER") {
+        value != nullptr && ascii_upper(*value) != "REQUESTER") {
         return std::unexpected(std::string("AWS_REQUEST_PAYER must be 'requester'"));
     }
     if (const std::string* value = find(values, "KARU_HTTP_VERSION");
@@ -180,7 +186,7 @@ CredentialCallback::~CredentialCallback() {
 }
 
 std::string canonical_option_name(std::string_view name) {
-    std::string result = uppercase(name);
+    std::string result = ascii_upper(name);
     // Provider-specific endpoint wins over a general SDK endpoint, but all
     // explicit spellings target the same Karu option. This prevents an env
     // alias from silently overriding a value set through the API.
@@ -202,21 +208,10 @@ std::string canonical_option_name(std::string_view name) {
 }
 
 std::string canonical_vsi_path(std::string_view path) {
-    auto convert = [&](std::string_view prefix, std::string_view vsi) {
-        return std::string(vsi) + std::string(path.substr(prefix.size()));
-    };
-    if (path.starts_with("s3://"))
-        return convert("s3://", "/vsis3/");
-    if (path.starts_with("gs://"))
-        return convert("gs://", "/vsigs/");
-    if (path.starts_with("az://"))
-        return convert("az://", "/vsiaz/");
-    if (path.starts_with("abfs://"))
-        return convert("abfs://", "/vsiadls/");
-    if (path.starts_with("hf://"))
-        return convert("hf://", "/vsihf/");
-    if (path.starts_with("source://"))
-        return convert("source://", "/vsisource/");
+    for (const auto& [scheme, vsi] : SCHEME_ALIASES) {
+        if (path.starts_with(scheme))
+            return std::string(vsi) + std::string(path.substr(scheme.size()));
+    }
     return std::string(path);
 }
 
@@ -227,14 +222,8 @@ bool path_prefix_matches(std::string_view path, std::string_view prefix) noexcep
 }
 
 bool option_is_true(std::string_view value) noexcept {
-    auto equals = [&](std::string_view expected) {
-        return value.size() == expected.size() &&
-               std::ranges::equal(value, expected, [](char left, char right) {
-                   return std::tolower(static_cast<unsigned char>(left)) ==
-                          std::tolower(static_cast<unsigned char>(right));
-               });
-    };
-    return equals("yes") || equals("true") || equals("on") || value == "1";
+    return ascii_iequal(value, "yes") || ascii_iequal(value, "true") || ascii_iequal(value, "on") ||
+           value == "1";
 }
 
 ConfigBuilder::ConfigBuilder(bool include_environment)
@@ -245,21 +234,16 @@ ConfigBuilder::ConfigBuilder(bool include_environment)
     // Later aliases in this table never override an earlier, more specific
     // spelling. Explicit builder values are held in a separate higher layer.
     config_options::for_each_environment([&](const char* name) {
-        const char* value = std::getenv(name);
-        if (value == nullptr || *value == '\0')
-            return;
-        environment_.try_emplace(canonical_option_name(name), value);
+        std::string value = environment(name);
+        if (!value.empty())
+            environment_.try_emplace(canonical_option_name(name), std::move(value));
     });
-    if (const char* cache = std::getenv("XDG_CACHE_HOME"); cache != nullptr && *cache != '\0')
-        cache_directory_ = cache;
+    cache_directory_ = environment("XDG_CACHE_HOME");
 #ifdef _WIN32
-    if (const char* home = std::getenv("USERPROFILE"); home != nullptr)
-        home_directory_ = home;
-    if (const char* app_data = std::getenv("APPDATA"); app_data != nullptr)
-        app_data_directory_ = app_data;
+    home_directory_ = environment("USERPROFILE");
+    app_data_directory_ = environment("APPDATA");
 #else
-    if (const char* home = std::getenv("HOME"); home != nullptr)
-        home_directory_ = home;
+    home_directory_ = environment("HOME");
 #endif
 }
 
@@ -440,7 +424,7 @@ HttpRequestOptions ConfigSnapshot::default_http_options() {
 HttpRequestOptions ConfigSnapshot::compute_http_options() const {
     const std::string_view path;
     HttpRequestOptions result;
-    const std::string version = uppercase(option(path, "KARU_HTTP_VERSION", "1.1"));
+    const std::string version = ascii_upper(option(path, "KARU_HTTP_VERSION", "1.1"));
     if (version == "AUTO")
         result.version = HttpVersion::Automatic;
     else if (version == "2" || version == "2TLS")

@@ -49,8 +49,13 @@ struct CloudProvider {
 [[nodiscard]] std::expected<PreparedRequest, RequestError>
 prepare_http(const ConfigSnapshot& config, const Resolved& object, std::string_view if_match);
 
+// Reads HF_TOKEN or the token file, so it belongs on a credential worker.
+[[nodiscard]] std::expected<std::string, RequestError>
+hugging_face_token(const ConfigSnapshot& config, std::string_view path);
+
+// An empty token sends no Authorization header.
 [[nodiscard]] std::expected<PreparedRequest, RequestError>
-prepare_hugging_face(const ConfigSnapshot& config, const Resolved& object,
+prepare_hugging_face(const ConfigSnapshot& config, const Resolved& object, std::string_view token,
                      std::string_view if_match);
 
 } // namespace karu::backends

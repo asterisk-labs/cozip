@@ -25,6 +25,10 @@ struct HttpResponse {
     std::string body;
 };
 
+// "HTTP 401: invalid_client: <description>" for a credential endpoint that
+// refused the request.
+[[nodiscard]] std::string failed_response(const HttpResponse& response);
+
 using IniSection = std::unordered_map<std::string, std::string>;
 using IniFile = std::unordered_map<std::string, IniSection>;
 
@@ -35,6 +39,12 @@ using IniFile = std::unordered_map<std::string, IniSection>;
 [[nodiscard]] std::optional<std::string> json_string(std::string_view json, std::string_view name);
 [[nodiscard]] std::optional<std::int64_t> json_integer(std::string_view json,
                                                        std::string_view name);
+// The raw text of a top-level member whose value is an object.
+[[nodiscard]] std::optional<std::string_view> json_object(std::string_view json,
+                                                          std::string_view name);
+// The members of an object whose values must all be strings.
+[[nodiscard]] std::optional<std::vector<Header>> json_string_members(std::string_view object);
+[[nodiscard]] std::optional<std::string> xml_value(std::string_view xml, std::string_view name);
 
 // How the running libcurl finds CA certificates.
 struct CurlCaSupport {
@@ -57,12 +67,14 @@ credential_request(std::string_view method, const std::string& url, std::string_
                    const std::vector<Header>& headers, long timeout_seconds = 5,
                    const HttpRequestOptions& options = {});
 [[nodiscard]] std::expected<ProviderCredentials, RequestError>
-oauth_token(const std::string& url, const std::string& form,
+oauth_token(std::string_view source, const std::string& url, const std::string& form,
             const std::vector<Header>& extra_headers = {}, const HttpRequestOptions& options = {});
+[[nodiscard]] std::int64_t token_expiry(std::int64_t lifetime);
 
 [[nodiscard]] std::string date_utc(std::time_t now, const char* format);
 [[nodiscard]] std::string rfc7231_date(std::time_t now);
-[[nodiscard]] std::int64_t iso8601_epoch(std::string_view text);
+[[nodiscard]] std::optional<std::int64_t> iso8601_epoch(std::string_view text);
+[[nodiscard]] IniFile parse_ini(std::string_view contents);
 [[nodiscard]] std::expected<IniFile, RequestError> read_ini(const std::string& path,
                                                             std::string_view purpose);
 [[nodiscard]] std::string range_header(std::uint64_t first, std::uint64_t length);

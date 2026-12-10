@@ -19,6 +19,15 @@ std::time_t timegm(std::tm& tm);
 
 // karu's paths are UTF-8 everywhere; Windows wants them wide.
 std::filesystem::path path_from_utf8(std::string_view utf8);
+// The same, but invalid UTF-8 is an error instead of the exception Windows throws.
+std::expected<std::filesystem::path, std::error_code> checked_path(std::string_view utf8);
+// Windows opens a path of MAX_PATH characters or more only through its \\?\ form,
+// which this returns for such a path. Other paths, and all paths elsewhere, are
+// returned unchanged.
+std::filesystem::path long_path(const std::filesystem::path& path);
+
+// The size of a local file.
+std::expected<std::uint64_t, std::error_code> file_size(std::string_view utf8_path);
 
 // Whether a failed POSIX link means the destination filesystem cannot provide
 // the hard-link publication primitive used for no-replace downloads.
