@@ -1,25 +1,18 @@
 #include "url.hpp"
 
+#include "../text.hpp"
 #include "../uri.hpp"
 
 #include <algorithm>
-#include <cctype>
-#include <ranges>
 
 namespace karu::backends {
 
 std::string trim(std::string value) {
-    const auto whitespace = [](unsigned char c) { return std::isspace(c) != 0; };
-    const auto first = std::ranges::find_if_not(value, whitespace);
-    const auto last = std::ranges::find_if_not(value | std::views::reverse, whitespace).base();
-    if (first >= last)
-        return {};
-    return std::string(first, last);
+    return std::string(trim_ascii(value));
 }
 
 std::string lower(std::string value) {
-    std::ranges::transform(value, value.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::ranges::transform(value, value.begin(), [](char c) { return ascii_lower(c); });
     return value;
 }
 

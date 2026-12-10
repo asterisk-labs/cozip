@@ -7,12 +7,12 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cstring>
 #include <ctime>
 #include <limits>
+#include <new>
 #include <optional>
 #include <random>
 #include <string_view>
@@ -55,29 +55,8 @@ std::optional<std::size_t> callback_size(std::size_t size, std::size_t count) no
     return size * count;
 }
 
-// HTTP case comparisons must not depend on the application's locale.
-constexpr unsigned char ascii_lower(unsigned char value) noexcept {
-    return value >= 'A' && value <= 'Z' ? static_cast<unsigned char>(value + ('a' - 'A')) : value;
-}
-
 bool header_name_is(std::string_view line, std::string_view name) noexcept {
-    if (line.size() < name.size())
-        return false;
-    for (std::size_t index = 0; index < name.size(); ++index) {
-        if (ascii_lower(static_cast<unsigned char>(line[index])) !=
-            ascii_lower(static_cast<unsigned char>(name[index]))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool ascii_equal(std::string_view left, std::string_view right) noexcept {
-    if (left.size() != right.size())
-        return false;
-    return std::ranges::equal(left, right, [](unsigned char a, unsigned char b) {
-        return ascii_lower(a) == ascii_lower(b);
-    });
+    return ascii_iequal(line.substr(0, name.size()), name);
 }
 
 bool same_origin_redirect(std::string_view original, std::string_view location) noexcept {
@@ -111,8 +90,8 @@ bool same_origin_redirect(std::string_view original, std::string_view location) 
         CurlText target_host = part(CURLUPART_HOST, 0);
         CurlText target_port = part(CURLUPART_PORT, CURLU_DEFAULT_PORT);
         return target_scheme && target_host && target_port &&
-               ascii_equal(source_scheme.get(), target_scheme.get()) &&
-               ascii_equal(source_host.get(), target_host.get()) &&
+               ascii_iequal(source_scheme.get(), target_scheme.get()) &&
+               ascii_iequal(source_host.get(), target_host.get()) &&
                std::string_view(source_port.get()) == target_port.get();
     } catch (...) {
         // Allocation failure while validating a redirect must fail closed.
@@ -121,6 +100,8 @@ bool same_origin_redirect(std::string_view original, std::string_view location) 
 }
 
 long response_status(std::string_view line) noexcept {
+    // The reason phrase is optional, so the code may run up to the CRLF.
+    line = trim_ascii(line);
     const std::size_t first = line.find(' ');
     if (first == std::string_view::npos)
         return 0;
@@ -146,65 +127,36 @@ std::string_view header_value(std::string_view line, std::string_view name) noex
     return value;
 }
 
-bool parse_u64(std::string_view text, std::uint64_t& value) noexcept {
-    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
-    return result.ec == std::errc{} && result.ptr == text.data() + text.size();
-}
-
-bool parse_content_range(std::string_view value, std::uint64_t& first, std::uint64_t& last,
-                         std::uint64_t& total, bool& have_total) noexcept {
-    constexpr std::string_view prefix = "bytes ";
-    if (!value.starts_with(prefix))
-        return false;
-    value.remove_prefix(prefix.size());
-    const auto dash = value.find('-');
-    const auto slash = value.find('/');
-    if (dash == std::string_view::npos || slash == std::string_view::npos || dash == 0 ||
-        dash > slash) {
+// Whether a Location header would take the user's headers to another origin.
+// libcurl may follow a status line that response_status could not parse, so
+// that counts as a redirect.
+bool blocks_redirect(std::string_view line, long status, const HttpRequestOptions& http,
+                     std::string_view original_url) noexcept {
+    if (!header_name_is(line, "location:") || !http.follow_redirects ||
+        !http.same_origin_redirects_only || (status != 0 && (status < 300 || status >= 400))) {
         return false;
     }
-    if (!parse_u64(value.substr(0, dash), first) ||
-        !parse_u64(value.substr(dash + 1, slash - dash - 1), last) || last < first) {
-        return false;
-    }
-    const std::string_view total_text = value.substr(slash + 1);
-    have_total = total_text != "*";
-    if (have_total && (!parse_u64(total_text, total) || total == 0 || last >= total))
-        return false;
-    return !total_text.empty();
-}
-
-bool parse_unsatisfied_content_range(std::string_view value, std::uint64_t& total) noexcept {
-    constexpr std::string_view prefix = "bytes */";
-    return value.starts_with(prefix) && parse_u64(value.substr(prefix.size()), total);
+    return !same_origin_redirect(original_url, header_value(line, "location:"));
 }
 
 bool valid_content_range(const Transfer& transfer) noexcept {
-    if (!transfer.content_range_seen || !transfer.content_range_valid ||
-        transfer.content_range_start != transfer.offset + transfer.resumed) {
+    if (!transfer.exchange->content_range_seen || !transfer.exchange->content_range_valid ||
+        transfer.exchange->content_range_start != transfer.offset + transfer.exchange->resumed) {
         return false;
     }
     const std::uint64_t requested_end = transfer.offset + transfer.length - 1;
-    if (transfer.content_range_end > requested_end)
+    if (transfer.exchange->content_range_end > requested_end)
         return false;
-    return transfer.content_range_end == requested_end ||
-           (transfer.content_range_has_total &&
-            transfer.content_range_end + 1 == transfer.content_range_total);
-}
-
-bool is_strong_etag(std::string_view value) noexcept {
-    if (value.size() < 2 || value.front() != '"' || value.back() != '"')
-        return false;
-    value.remove_prefix(1);
-    value.remove_suffix(1);
-    return std::ranges::all_of(value,
-                               [](unsigned char c) { return c >= 0x21 && c != '"' && c != 0x7f; });
+    return transfer.exchange->content_range_end == requested_end ||
+           (transfer.exchange->content_range_has_total &&
+            transfer.exchange->content_range_end + 1 == transfer.exchange->content_range_total);
 }
 
 // Catch servers that ignore a single-tag If-Match. The server evaluates lists and "*".
 bool contradicts_pin(const Transfer& transfer) noexcept {
     const std::string_view pin = version_pin(transfer);
-    return is_strong_etag(pin) && !transfer.response_etag.empty() && transfer.response_etag != pin;
+    return detail::is_strong_etag(pin) && !transfer.exchange->response_etag.empty() &&
+           transfer.exchange->response_etag != pin;
 }
 
 template <std::size_t Capacity>
@@ -234,30 +186,30 @@ void record_encoding(EncodingHeaders& encoding, std::string_view line) {
 }
 
 void reset_response(Transfer& transfer) noexcept {
-    transfer.received = transfer.resumed;
-    transfer.response_etag.clear();
-    transfer.version_changed = false;
+    transfer.received = transfer.exchange->resumed;
+    transfer.exchange->response_etag.clear();
+    transfer.exchange->version_changed = false;
     transfer.scatter_cursor = 0;
-    transfer.skip = 0;
-    transfer.body_length = -1;
-    transfer.consume = 0;
-    transfer.satisfied = false;
-    transfer.checked_status = false;
-    transfer.http_status = 0;
-    transfer.redirect_blocked = false;
-    transfer.content_range_seen = false;
-    transfer.content_range_valid = false;
-    transfer.content_range_matches = false;
-    transfer.content_range_start = 0;
-    transfer.content_range_end = 0;
-    transfer.content_range_total = 0;
-    transfer.content_range_has_total = false;
-    transfer.range_fallback_rejected = false;
-    transfer.encoding = {};
-    transfer.response_region.clear();
-    transfer.retry_after = 0;
-    transfer.error_body_size = 0;
-    transfer.error_body_received = 0;
+    transfer.exchange->skip = 0;
+    transfer.exchange->body_length = -1;
+    transfer.exchange->consume = 0;
+    transfer.exchange->satisfied = false;
+    transfer.exchange->checked_status = false;
+    transfer.exchange->http_status = 0;
+    transfer.exchange->redirect_blocked = false;
+    transfer.exchange->content_range_seen = false;
+    transfer.exchange->content_range_valid = false;
+    transfer.exchange->content_range_matches = false;
+    transfer.exchange->content_range_start = 0;
+    transfer.exchange->content_range_end = 0;
+    transfer.exchange->content_range_total = 0;
+    transfer.exchange->content_range_has_total = false;
+    transfer.exchange->range_fallback_rejected = false;
+    transfer.exchange->encoding = {};
+    transfer.exchange->response_region.clear();
+    transfer.exchange->retry_after = 0;
+    transfer.exchange->error_body_size = 0;
+    transfer.exchange->error_body_received = 0;
 }
 
 std::size_t write_callback(char* data, std::size_t size, std::size_t count,
@@ -268,74 +220,77 @@ std::size_t write_callback(char* data, std::size_t size, std::size_t count,
     auto& transfer = *static_cast<Transfer*>(userdata);
     std::size_t remaining = *incoming;
 
-    if (transfer.satisfied) {
+    if (transfer.exchange->satisfied) {
         transfer.batch->counters.add(transfer.batch->counters.received_bytes, *incoming);
         return *incoming;
     }
 
-    if (!transfer.checked_status) {
-        transfer.checked_status = true;
-        curl_easy_getinfo(transfer.easy.get(), CURLINFO_RESPONSE_CODE, &transfer.http_status);
-        if (transfer.http_status >= 200 && transfer.http_status < 300 &&
-            detail::transformed(transfer.encoding)) {
+    if (!transfer.exchange->checked_status) {
+        transfer.exchange->checked_status = true;
+        curl_easy_getinfo(transfer.easy.get(), CURLINFO_RESPONSE_CODE,
+                          &transfer.exchange->http_status);
+        if (transfer.exchange->http_status >= 200 && transfer.exchange->http_status < 300 &&
+            detail::transformed(transfer.exchange->encoding)) {
             return 0;
         }
-        if (transfer.http_status >= 200 && transfer.http_status < 300 &&
+        if (transfer.exchange->http_status >= 200 && transfer.exchange->http_status < 300 &&
             contradicts_pin(transfer)) {
             // Reject the new version before copying any of its bytes.
-            transfer.version_changed = true;
+            transfer.exchange->version_changed = true;
             return 0;
         }
-        if (transfer.http_status == 206 && !valid_content_range(transfer)) {
+        if (transfer.exchange->http_status == 206 && !valid_content_range(transfer)) {
             return 0;
         }
-        if (transfer.http_status == 200 && transfer.resumed > 0) {
+        if (transfer.exchange->http_status == 200 && transfer.exchange->resumed > 0) {
             // Range was ignored. Restart from this full body so the fallback
             // limit applies to the original offset, not offset + resumed.
-            transfer.resumed = 0;
+            transfer.exchange->resumed = 0;
             transfer.received = 0;
         }
-        const std::uint64_t first = transfer.offset + transfer.resumed;
-        if (transfer.http_status == 200 && first > 0) {
-            if (first > transfer.range_fallback_limit) {
-                transfer.range_fallback_rejected = true;
+        const std::uint64_t first = transfer.offset + transfer.exchange->resumed;
+        if (transfer.exchange->http_status == 200 && first > 0) {
+            if (first > transfer.exchange->range_fallback_limit) {
+                transfer.exchange->range_fallback_rejected = true;
                 return 0;
             }
-            transfer.skip = first;
+            transfer.exchange->skip = first;
         }
         curl_off_t body_length = -1;
         curl_easy_getinfo(transfer.easy.get(), CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &body_length);
-        transfer.body_length = body_length;
-        const std::uint64_t wanted = transfer.length - transfer.resumed;
-        transfer.consume = transfer.skip > std::numeric_limits<std::uint64_t>::max() - wanted
-                               ? std::numeric_limits<std::uint64_t>::max()
-                               : transfer.skip + wanted;
+        transfer.exchange->body_length = body_length;
+        const std::uint64_t wanted = transfer.length - transfer.exchange->resumed;
+        transfer.exchange->consume =
+            transfer.exchange->skip > std::numeric_limits<std::uint64_t>::max() - wanted
+                ? std::numeric_limits<std::uint64_t>::max()
+                : transfer.exchange->skip + wanted;
     }
 
-    if (transfer.http_status >= 200 && transfer.http_status < 300)
+    if (transfer.exchange->http_status >= 200 && transfer.exchange->http_status < 300)
         transfer.batch->counters.add(transfer.batch->counters.received_bytes, *incoming);
 
-    if (transfer.http_status >= 300 && transfer.http_status < 400 &&
-        transfer.http->follow_redirects) {
+    if (transfer.exchange->http_status >= 300 && transfer.exchange->http_status < 400 &&
+        transfer.exchange->http->follow_redirects) {
         return *incoming;
     }
 
-    if (transfer.http_status >= 300) {
-        capture_error_body(transfer.http_buffers->error_body, transfer.error_body_size, data,
-                           *incoming);
-        if (*incoming > kDrainLimit - std::min(kDrainLimit, transfer.error_body_received)) {
+    if (transfer.exchange->http_status >= 300) {
+        capture_error_body(transfer.exchange->http_buffers->error_body,
+                           transfer.exchange->error_body_size, data, *incoming);
+        if (*incoming >
+            kDrainLimit - std::min(kDrainLimit, transfer.exchange->error_body_received)) {
             return 0;
         }
-        transfer.error_body_received += *incoming;
+        transfer.exchange->error_body_received += *incoming;
         return *incoming;
     }
 
-    if (transfer.skip > 0) {
+    if (transfer.exchange->skip > 0) {
         const auto drop =
-            static_cast<std::size_t>(std::min<std::uint64_t>(transfer.skip, remaining));
+            static_cast<std::size_t>(std::min<std::uint64_t>(transfer.exchange->skip, remaining));
         data += drop;
         remaining -= drop;
-        transfer.skip -= drop;
+        transfer.exchange->skip -= drop;
     }
     if (remaining == 0)
         return *incoming;
@@ -346,12 +301,12 @@ std::size_t write_callback(char* data, std::size_t size, std::size_t count,
         store_payload(transfer, data, take);
 
     if (transfer.received == transfer.length) {
-        transfer.satisfied = true;
+        transfer.exchange->satisfied = true;
         std::uint64_t excess = std::numeric_limits<std::uint64_t>::max();
-        if (transfer.body_length >= 0) {
-            const auto body = static_cast<std::uint64_t>(transfer.body_length);
-            excess = body > transfer.consume ? body - transfer.consume : 0;
-        } else if (take == remaining && transfer.http_status != 200) {
+        if (transfer.exchange->body_length >= 0) {
+            const auto body = static_cast<std::uint64_t>(transfer.exchange->body_length);
+            excess = body > transfer.exchange->consume ? body - transfer.exchange->consume : 0;
+        } else if (take == remaining && transfer.exchange->http_status != 200) {
             excess = 0;
         }
         if (excess > kDrainLimit)
@@ -368,50 +323,51 @@ std::size_t header_callback(char* data, std::size_t size, std::size_t count,
     auto& transfer = *static_cast<Transfer*>(userdata);
     const std::string_view line(data, *bytes);
 
-    // libcurl reports a new status line for redirects and interim responses.
-    if (line.starts_with("HTTP/")) {
-        reset_response(transfer);
-        transfer.http_status = response_status(line);
-    } else if (header_name_is(line, "location:") && transfer.http_status >= 300 &&
-               transfer.http_status < 400 && transfer.http->follow_redirects &&
-               transfer.http->same_origin_redirects_only &&
-               !same_origin_redirect(transfer.request_url, header_value(line, "location:"))) {
-        transfer.redirect_blocked = true;
+    try {
+        // libcurl reports a new status line for redirects and interim responses.
+        if (line.starts_with("HTTP/")) {
+            reset_response(transfer);
+            transfer.exchange->http_status = response_status(line);
+        } else if (blocks_redirect(line, transfer.exchange->http_status, *transfer.exchange->http,
+                                   transfer.exchange->request_url)) {
+            transfer.exchange->redirect_blocked = true;
+            return 0;
+        } else if (header_name_is(line, "content-range:")) {
+            transfer.exchange->content_range_seen = true;
+            transfer.exchange->content_range_valid = detail::parse_content_range(
+                header_value(line, "content-range:"), transfer.exchange->content_range_start,
+                transfer.exchange->content_range_end, transfer.exchange->content_range_total,
+                transfer.exchange->content_range_has_total);
+            if (transfer.exchange->content_range_valid)
+                transfer.exchange->content_range_matches = valid_content_range(transfer);
+        } else if (header_name_is(line, "x-amz-bucket-region:")) {
+            transfer.exchange->response_region =
+                std::string(header_value(line, "x-amz-bucket-region:"));
+        } else if (header_name_is(line, "retry-after:")) {
+            transfer.exchange->retry_after =
+                detail::retry_after_seconds(header_value(line, "retry-after:"), std::time(nullptr));
+        } else if (header_name_is(line, "etag:")) {
+            // Only a strong validator can pin a resumed range with If-Match.
+            const std::string_view value = header_value(line, "etag:");
+            if (value.size() <= 255 && detail::is_strong_etag(value))
+                transfer.exchange->response_etag = std::string(value);
+        } else {
+            record_encoding(transfer.exchange->encoding, line);
+        }
+    } catch (const std::bad_alloc&) {
+        // Fail this transfer rather than terminate the process.
         return 0;
-    } else if (header_name_is(line, "content-range:")) {
-        transfer.content_range_seen = true;
-        transfer.content_range_valid =
-            parse_content_range(header_value(line, "content-range:"), transfer.content_range_start,
-                                transfer.content_range_end, transfer.content_range_total,
-                                transfer.content_range_has_total);
-        if (transfer.content_range_valid)
-            transfer.content_range_matches = valid_content_range(transfer);
-    } else if (header_name_is(line, "x-amz-bucket-region:")) {
-        transfer.response_region = std::string(header_value(line, "x-amz-bucket-region:"));
-    } else if (header_name_is(line, "retry-after:")) {
-        transfer.retry_after =
-            detail::retry_after_seconds(header_value(line, "retry-after:"), std::time(nullptr));
-    } else if (header_name_is(line, "etag:")) {
-        // Only a strong validator can pin a resumed range with If-Match.
-        const std::string_view value = header_value(line, "etag:");
-        if (value.size() <= 255 && is_strong_etag(value))
-            transfer.response_etag = std::string(value);
-    } else {
-        record_encoding(transfer.encoding, line);
     }
     return *bytes;
 }
 
+// add_configured_headers has already rejected names and values that could
+// split a header line.
 std::expected<Slist, std::string>
 build_headers(const std::vector<std::pair<std::string, std::string>>& values,
               std::string_view range) {
     Slist headers;
-    auto append = [&](std::string_view name,
-                      std::string_view value) -> std::expected<void, std::string> {
-        if (name.empty() || name.find_first_of(":\r\n") != std::string_view::npos ||
-            value.find_first_of("\r\n") != std::string_view::npos) {
-            return std::unexpected("invalid HTTP header name or value");
-        }
+    auto append = [&](std::string_view name, std::string_view value) {
         std::string line;
         line.reserve(name.size() + value.size() + 2);
         line.append(name);
@@ -419,17 +375,17 @@ build_headers(const std::vector<std::pair<std::string, std::string>>& values,
         line.append(value);
         curl_slist* appended = curl_slist_append(headers.get(), line.c_str());
         if (appended == nullptr)
-            return std::unexpected("out of memory building HTTP headers");
+            return false;
         static_cast<void>(headers.release());
         headers.reset(appended);
-        return {};
+        return true;
     };
     for (const auto& [name, value] : values) {
-        if (auto added = append(name, value); !added)
-            return std::unexpected(added.error());
+        if (!append(name, value))
+            return std::unexpected("out of memory building HTTP headers");
     }
-    if (auto added = append("Range", range); !added)
-        return std::unexpected(added.error());
+    if (!append("Range", range))
+        return std::unexpected("out of memory building HTTP headers");
     return headers;
 }
 
@@ -522,8 +478,7 @@ struct ProbeState {
     std::span<std::byte> destination{};
     std::string_view if_match;
     std::uint64_t fallback_limit = 0;
-    bool follow_redirects = true;
-    bool same_origin_redirects_only = false;
+    const HttpRequestOptions* http = nullptr;
     std::string_view original_url;
     RangeStats* stats = nullptr;
 
@@ -595,7 +550,8 @@ bool answers(const ByteRange& range, std::uint64_t first, std::uint64_t last,
 bool start_body(ProbeState& state, long status) noexcept {
     if (detail::transformed(state.encoding))
         return false;
-    if (is_strong_etag(state.if_match) && !state.etag.empty() && state.etag != state.if_match) {
+    if (detail::is_strong_etag(state.if_match) && !state.etag.empty() &&
+        state.etag != state.if_match) {
         state.version_changed = true;
         return false;
     }
@@ -646,7 +602,7 @@ std::size_t probe_body_callback(char* data, std::size_t size, std::size_t count,
     auto& state = *static_cast<ProbeState*>(userdata);
     long status = 0;
     curl_easy_getinfo(state.easy, CURLINFO_RESPONSE_CODE, &status);
-    if (status >= 300 && status < 400 && state.follow_redirects)
+    if (status >= 300 && status < 400 && state.http->follow_redirects)
         return *bytes;
     if (status >= 300) {
         capture_error_body(state.error_body, state.error_body_size, data, *bytes);
@@ -697,48 +653,50 @@ std::size_t probe_header_callback(char* data, std::size_t size, std::size_t coun
     auto& state = *static_cast<ProbeState*>(userdata);
     const std::string_view line(data, *bytes);
 
-    if (line.starts_with("HTTP/")) {
-        reset_response(state);
-        state.http_status = response_status(line);
-    } else if (header_name_is(line, "location:") && state.http_status >= 300 &&
-               state.http_status < 400 && state.follow_redirects &&
-               state.same_origin_redirects_only &&
-               !same_origin_redirect(state.original_url, header_value(line, "location:"))) {
-        state.redirect_blocked = true;
+    try {
+        if (line.starts_with("HTTP/")) {
+            reset_response(state);
+            state.http_status = response_status(line);
+        } else if (blocks_redirect(line, state.http_status, *state.http, state.original_url)) {
+            state.redirect_blocked = true;
+            return 0;
+        } else if (header_name_is(line, "content-range:")) {
+            const std::string_view value = header_value(line, "content-range:");
+            std::uint64_t parsed_total = 0;
+            bool parsed_have_total = false;
+            state.content_range_valid =
+                detail::parse_content_range(value, state.range_first, state.range_last,
+                                            parsed_total, parsed_have_total) &&
+                parsed_have_total;
+            if (state.content_range_valid) {
+                state.total = parsed_total;
+                state.have_total = true;
+                state.content_range_answers =
+                    answers(state.range, state.range_first, state.range_last, parsed_total);
+                return *bytes;
+            }
+            std::uint64_t unsatisfied_total = 0;
+            state.unsatisfied_content_range_valid =
+                detail::parse_unsatisfied_content_range(value, unsatisfied_total);
+            if (state.unsatisfied_content_range_valid) {
+                state.total = unsatisfied_total;
+                state.have_total = true;
+            }
+        } else if (header_name_is(line, "x-amz-bucket-region:")) {
+            state.response_region = std::string(header_value(line, "x-amz-bucket-region:"));
+        } else if (header_name_is(line, "retry-after:")) {
+            state.retry_after =
+                detail::retry_after_seconds(header_value(line, "retry-after:"), std::time(nullptr));
+        } else if (header_name_is(line, "etag:")) {
+            // A weak validator cannot be used with If-Match, so it is not reported.
+            const std::string_view value = header_value(line, "etag:");
+            if (value.size() <= 255 && detail::is_strong_etag(value))
+                state.etag = std::string(value);
+        } else {
+            record_encoding(state.encoding, line);
+        }
+    } catch (const std::bad_alloc&) {
         return 0;
-    } else if (header_name_is(line, "content-range:")) {
-        const std::string_view value = header_value(line, "content-range:");
-        std::uint64_t parsed_total = 0;
-        bool parsed_have_total = false;
-        state.content_range_valid = parse_content_range(value, state.range_first, state.range_last,
-                                                        parsed_total, parsed_have_total) &&
-                                    parsed_have_total;
-        if (state.content_range_valid) {
-            state.total = parsed_total;
-            state.have_total = true;
-            state.content_range_answers =
-                answers(state.range, state.range_first, state.range_last, parsed_total);
-            return *bytes;
-        }
-        std::uint64_t unsatisfied_total = 0;
-        state.unsatisfied_content_range_valid =
-            parse_unsatisfied_content_range(value, unsatisfied_total);
-        if (state.unsatisfied_content_range_valid) {
-            state.total = unsatisfied_total;
-            state.have_total = true;
-        }
-    } else if (header_name_is(line, "x-amz-bucket-region:")) {
-        state.response_region = std::string(header_value(line, "x-amz-bucket-region:"));
-    } else if (header_name_is(line, "retry-after:")) {
-        state.retry_after =
-            detail::retry_after_seconds(header_value(line, "retry-after:"), std::time(nullptr));
-    } else if (header_name_is(line, "etag:")) {
-        // A weak validator cannot be used with If-Match, so it is not reported.
-        const std::string_view value = header_value(line, "etag:");
-        if (value.size() <= 255 && is_strong_etag(value))
-            state.etag = std::string(value);
-    } else {
-        record_encoding(state.encoding, line);
     }
     return *bytes;
 }
@@ -746,35 +704,38 @@ std::size_t probe_header_callback(char* data, std::size_t size, std::size_t coun
 } // namespace
 
 std::string_view version_pin(const Transfer& transfer) noexcept {
-    return transfer.if_match.empty() ? std::string_view(transfer.resume_etag)
+    return transfer.if_match.empty() ? std::string_view(transfer.exchange->resume_etag)
                                      : std::string_view(transfer.if_match);
 }
 
 void plan_resume(Transfer& transfer) {
-    if (!transfer.if_match.empty() && !is_strong_etag(transfer.if_match)) {
+    if (!transfer.if_match.empty() && !detail::is_strong_etag(transfer.if_match)) {
         // Lists and "*" may accept a different version. Restart the full range.
-        transfer.resumed = 0;
-        transfer.resume_etag.clear();
+        transfer.exchange->resumed = 0;
+        transfer.exchange->resume_etag.clear();
         return;
     }
-    if (transfer.version_changed || (transfer.http_status == 412 && transfer.if_match.empty())) {
+    if (transfer.exchange->version_changed ||
+        (transfer.exchange->http_status == 412 && transfer.if_match.empty())) {
         // Discard the old prefix before retrying after a version change.
-        transfer.resumed = 0;
-        transfer.resume_etag.clear();
+        transfer.exchange->resumed = 0;
+        transfer.exchange->resume_etag.clear();
         return;
     }
-    const bool data = transfer.http_status == 200 || transfer.http_status == 206;
-    if (!data || transfer.received <= transfer.resumed || transfer.received >= transfer.length)
+    const bool data =
+        transfer.exchange->http_status == 200 || transfer.exchange->http_status == 206;
+    if (!data || transfer.received <= transfer.exchange->resumed ||
+        transfer.received >= transfer.length)
         return;
-    if (transfer.if_match.empty() && transfer.resume_etag.empty()) {
-        if (transfer.response_etag.empty()) {
+    if (transfer.if_match.empty() && transfer.exchange->resume_etag.empty()) {
+        if (transfer.exchange->response_etag.empty()) {
             // Nothing identifies this version, so the retry starts over.
-            transfer.resumed = 0;
+            transfer.exchange->resumed = 0;
             return;
         }
-        transfer.resume_etag = transfer.response_etag;
+        transfer.exchange->resume_etag = transfer.exchange->response_etag;
     }
-    transfer.resumed = transfer.received;
+    transfer.exchange->resumed = transfer.received;
 }
 
 bool ensure_sink(Transfer& transfer) noexcept {
@@ -838,13 +799,14 @@ void store_payload(Transfer& transfer, const void* data, std::size_t size) noexc
 
 std::expected<void, std::string> configure(Transfer& transfer, CURLSH* share,
                                            const ClientOptions& options) {
-    if (!transfer.http || !transfer.http_buffers)
+    if (!transfer.exchange->http || !transfer.exchange->http_buffers)
         return std::unexpected("HTTP transfer state is not initialized");
     reset_response(transfer);
-    transfer.range_fallback_limit = options.range_fallback_limit;
-    transfer.http_buffers->error[0] = '\0';
+    transfer.exchange->range_fallback_limit = options.range_fallback_limit;
+    transfer.exchange->http_buffers->error[0] = '\0';
 
-    auto headers = build_headers(transfer.request_headers, transfer.request_range);
+    auto headers =
+        build_headers(transfer.exchange->request_headers, transfer.exchange->request_range);
     if (!headers)
         return std::unexpected(headers.error());
     transfer.headers = std::move(*headers);
@@ -853,10 +815,10 @@ std::expected<void, std::string> configure(Transfer& transfer, CURLSH* share,
         transfer.easy.get(), CURLOPT_URL, transfer.url().c_str(), CURLOPT_WRITEFUNCTION,
         write_callback, CURLOPT_WRITEDATA, &transfer, CURLOPT_HEADERFUNCTION, header_callback,
         CURLOPT_HEADERDATA, &transfer, CURLOPT_PRIVATE, &transfer, CURLOPT_SHARE, share,
-        CURLOPT_ERRORBUFFER, transfer.http_buffers->error.data(), CURLOPT_NOSIGNAL, 1L,
+        CURLOPT_ERRORBUFFER, transfer.exchange->http_buffers->error.data(), CURLOPT_NOSIGNAL, 1L,
         CURLOPT_PATH_AS_IS, 1L, CURLOPT_UNRESTRICTED_AUTH, 0L, CURLOPT_MAXREDIRS, 10L,
         CURLOPT_TCP_KEEPALIVE, 1L, CURLOPT_CONNECTTIMEOUT, options.connect_timeout_seconds,
-        CURLOPT_TIMEOUT_MS, transfer.deadline.curl_timeout_ms(), CURLOPT_LOW_SPEED_LIMIT,
+        CURLOPT_TIMEOUT_MS, transfer.exchange->deadline.curl_timeout_ms(), CURLOPT_LOW_SPEED_LIMIT,
         options.low_speed_limit, CURLOPT_LOW_SPEED_TIME, options.low_speed_time_seconds,
         CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
     if (!configured)
@@ -875,7 +837,7 @@ std::expected<void, std::string> configure(Transfer& transfer, CURLSH* share,
         curl_easy_setopt(transfer.easy.get(), CURLOPT_BUFFERSIZE, receive_buffer_size()));
     if (auto protocols = restrict_to_http(transfer.easy.get()); !protocols)
         return protocols;
-    if (auto http = apply_http_options(transfer.easy.get(), *transfer.http); !http)
+    if (auto http = apply_http_options(transfer.easy.get(), *transfer.exchange->http); !http)
         return http;
     if (transfer.headers) {
         return set_option(transfer.easy.get(), CURLOPT_HTTPHEADER, transfer.headers.get());
@@ -951,8 +913,7 @@ std::expected<RangeReply, Failure> get_range(const Locator& locator, CURL* easy,
                            .destination = destination,
                            .if_match = if_match,
                            .fallback_limit = options.range_fallback_limit,
-                           .follow_redirects = request->http.follow_redirects,
-                           .same_origin_redirects_only = request->http.same_origin_redirects_only,
+                           .http = &request->http,
                            .original_url = request->url,
                            .stats = &stats};
         error_buffer[0] = '\0';
@@ -994,7 +955,7 @@ std::expected<RangeReply, Failure> get_range(const Locator& locator, CURL* easy,
 
         if (!credentials_retried &&
             detail::credentials_expired(locator.resolved.backend, http_status, error_body)) {
-            request_builder.invalidate_credentials(locator);
+            request_builder.invalidate_credentials(locator, request->credential_generation);
             credentials_retried = true;
             ++stats.credential_refreshes;
             continue;

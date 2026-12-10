@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <ctime>
@@ -15,6 +14,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <memory>
 #include <openssl/pem.h>
 #include <ranges>
@@ -25,8 +25,9 @@
 namespace karu::backends {
 
 std::expected<bool, RequestError> path_exists(const std::string& path, std::string_view purpose) {
-    std::error_code error;
-    const bool exists = std::filesystem::exists(os::path_from_utf8(path), error);
+    const auto native = os::checked_path(path);
+    std::error_code error = native ? std::error_code{} : native.error();
+    const bool exists = native && std::filesystem::exists(*native, error);
     if (error) {
         return std::unexpected(RequestError{KARU_ERR_CREDENTIALS, std::string(purpose) +
                                                                       ": cannot inspect '" + path +
@@ -37,8 +38,11 @@ std::expected<bool, RequestError> path_exists(const std::string& path, std::stri
 
 std::expected<std::string, RequestError> read_text_file(const std::string& path,
                                                         std::string_view purpose) {
-    std::ifstream stream(path, std::ios::binary);
-    if (!stream) {
+    const auto native = os::checked_path(path);
+    std::ifstream stream;
+    if (native)
+        stream.open(*native, std::ios::binary);
+    if (!stream.is_open()) {
         return std::unexpected(RequestError{KARU_ERR_CREDENTIALS,
                                             std::string(purpose) + ": cannot open '" + path + "'"});
     }
@@ -61,85 +65,230 @@ std::expected<std::string, RequestError> read_text_file(const std::string& path,
     return contents;
 }
 
-std::optional<std::string> json_string(std::string_view json, std::string_view name) {
-    const std::string needle = "\"" + std::string(name) + "\"";
-    std::size_t position = 0;
-    while ((position = json.find(needle, position)) != std::string_view::npos) {
-        std::size_t cursor = position + needle.size();
-        while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor])))
-            ++cursor;
-        if (cursor >= json.size() || json[cursor] != ':') {
-            position += needle.size();
-            continue;
-        }
+namespace {
+
+std::size_t skip_json_space(std::string_view json, std::size_t cursor) {
+    while (cursor < json.size() && ascii_space(json[cursor]))
         ++cursor;
-        while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor])))
+    return cursor;
+}
+
+// The position after the string that opens at cursor.
+std::optional<std::size_t> skip_json_string(std::string_view json, std::size_t cursor) {
+    for (++cursor; cursor < json.size(); ++cursor) {
+        if (json[cursor] == '\\')
             ++cursor;
-        if (cursor >= json.size() || json[cursor] != '"')
-            return std::nullopt;
-        ++cursor;
-        std::string result;
-        while (cursor < json.size()) {
-            const char c = json[cursor++];
-            if (c == '"')
-                return result;
-            if (c != '\\') {
-                result.push_back(c);
-                continue;
-            }
-            if (cursor >= json.size())
-                return std::nullopt;
-            const char escaped = json[cursor++];
-            switch (escaped) {
-            case '"':
-            case '\\':
-            case '/':
-                result.push_back(escaped);
-                break;
-            case 'b':
-                result.push_back('\b');
-                break;
-            case 'f':
-                result.push_back('\f');
-                break;
-            case 'n':
-                result.push_back('\n');
-                break;
-            case 'r':
-                result.push_back('\r');
-                break;
-            case 't':
-                result.push_back('\t');
-                break;
-            default:
-                return std::nullopt;
-            }
-        }
-        return std::nullopt;
+        else if (json[cursor] == '"')
+            return cursor + 1;
     }
     return std::nullopt;
 }
 
-std::optional<std::int64_t> json_integer(std::string_view json, std::string_view name) {
-    if (auto quoted = json_string(json, name)) {
-        std::int64_t value = 0;
-        const auto parsed = std::from_chars(quoted->data(), quoted->data() + quoted->size(), value);
-        if (parsed.ec == std::errc{} && parsed.ptr == quoted->data() + quoted->size())
-            return value;
+// The position after the value that starts at cursor. Objects and arrays are
+// skipped whole, so a nested key never answers a top-level lookup.
+std::optional<std::size_t> skip_json_value(std::string_view json, std::size_t cursor) {
+    if (cursor >= json.size())
+        return std::nullopt;
+    if (json[cursor] == '"')
+        return skip_json_string(json, cursor);
+    if (json[cursor] != '{' && json[cursor] != '[') {
+        const std::size_t end = std::min(json.find_first_of(",}] \t\r\n", cursor), json.size());
+        return end == cursor ? std::nullopt : std::optional(end);
     }
-    const std::string needle = "\"" + std::string(name) + "\"";
-    const std::size_t found = json.find(needle);
-    if (found == std::string_view::npos)
-        return std::nullopt;
-    std::size_t cursor = json.find(':', found + needle.size());
-    if (cursor == std::string_view::npos)
-        return std::nullopt;
-    ++cursor;
-    while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor])))
+    std::size_t depth = 0;
+    while (cursor < json.size()) {
+        const char c = json[cursor];
+        if (c == '"') {
+            const auto end = skip_json_string(json, cursor);
+            if (!end)
+                return std::nullopt;
+            cursor = *end;
+            continue;
+        }
+        if (c == '{' || c == '[')
+            ++depth;
+        else if ((c == '}' || c == ']') && --depth == 0)
+            return cursor + 1;
         ++cursor;
-    std::int64_t value = 0;
-    const auto parsed = std::from_chars(json.data() + cursor, json.data() + json.size(), value);
-    return parsed.ec == std::errc{} ? std::optional(value) : std::nullopt;
+    }
+    return std::nullopt;
+}
+
+// Calls visit(key, value) for each member of a JSON object, both still in their
+// JSON spelling, until visit returns false. Returns false for a malformed object.
+template <typename Visit> bool visit_json_members(std::string_view json, Visit visit) {
+    std::size_t cursor = skip_json_space(json, 0);
+    if (cursor >= json.size() || json[cursor] != '{')
+        return false;
+    cursor = skip_json_space(json, cursor + 1);
+    if (cursor < json.size() && json[cursor] == '}')
+        return true;
+    while (cursor < json.size() && json[cursor] == '"') {
+        const auto key_end = skip_json_string(json, cursor);
+        if (!key_end)
+            return false;
+        const std::string_view key = json.substr(cursor, *key_end - cursor);
+        cursor = skip_json_space(json, *key_end);
+        if (cursor >= json.size() || json[cursor] != ':')
+            return false;
+        const std::size_t value_start = skip_json_space(json, cursor + 1);
+        const auto value_end = skip_json_value(json, value_start);
+        if (!value_end)
+            return false;
+        if (!visit(key, json.substr(value_start, *value_end - value_start)))
+            return true;
+        cursor = skip_json_space(json, *value_end);
+        if (cursor < json.size() && json[cursor] == '}')
+            return true;
+        if (cursor >= json.size() || json[cursor] != ',')
+            return false;
+        cursor = skip_json_space(json, cursor + 1);
+    }
+    return false;
+}
+
+std::optional<std::string_view> json_member(std::string_view json, std::string_view name) {
+    std::optional<std::string_view> found;
+    visit_json_members(json, [&](std::string_view key, std::string_view value) {
+        if (key.substr(1, key.size() - 2) != name)
+            return true;
+        found = value;
+        return false;
+    });
+    return found;
+}
+
+std::optional<std::string> decode_json_string(std::string_view quoted) {
+    if (quoted.size() < 2 || quoted.front() != '"' || quoted.back() != '"')
+        return std::nullopt;
+    std::string result;
+    for (std::size_t cursor = 1; cursor + 1 < quoted.size(); ++cursor) {
+        if (quoted[cursor] != '\\') {
+            result.push_back(quoted[cursor]);
+            continue;
+        }
+        switch (quoted[++cursor]) {
+        case '"':
+        case '\\':
+        case '/':
+            result.push_back(quoted[cursor]);
+            break;
+        case 'b':
+            result.push_back('\b');
+            break;
+        case 'f':
+            result.push_back('\f');
+            break;
+        case 'n':
+            result.push_back('\n');
+            break;
+        case 'r':
+            result.push_back('\r');
+            break;
+        case 't':
+            result.push_back('\t');
+            break;
+        default:
+            return std::nullopt;
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+std::optional<std::string> json_string(std::string_view json, std::string_view name) {
+    const auto value = json_member(json, name);
+    return value ? decode_json_string(*value) : std::nullopt;
+}
+
+std::optional<std::int64_t> json_integer(std::string_view json, std::string_view name) {
+    const auto value = json_member(json, name);
+    if (!value)
+        return std::nullopt;
+    std::string_view digits = *value;
+    std::optional<std::string> quoted;
+    if (digits.starts_with('"')) {
+        quoted = decode_json_string(digits);
+        if (!quoted)
+            return std::nullopt;
+        digits = *quoted;
+    }
+    std::int64_t result = 0;
+    const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), result);
+    if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size())
+        return std::nullopt;
+    return result;
+}
+
+std::optional<std::string_view> json_object(std::string_view json, std::string_view name) {
+    const auto value = json_member(json, name);
+    return value && value->starts_with('{') ? value : std::nullopt;
+}
+
+std::optional<std::vector<Header>> json_string_members(std::string_view object) {
+    std::vector<Header> members;
+    bool strings = true;
+    const bool parsed =
+        visit_json_members(object, [&](std::string_view key, std::string_view value) {
+            auto name = decode_json_string(key);
+            auto text = decode_json_string(value);
+            strings = name && text;
+            if (strings)
+                members.emplace_back(std::move(*name), std::move(*text));
+            return strings;
+        });
+    if (!parsed || !strings)
+        return std::nullopt;
+    return members;
+}
+
+std::optional<std::string> xml_value(std::string_view xml, std::string_view name) {
+    const std::string open = "<" + std::string(name) + ">";
+    const std::string close = "</" + std::string(name) + ">";
+    const std::size_t first = xml.find(open);
+    if (first == std::string_view::npos)
+        return std::nullopt;
+    const std::size_t start = first + open.size();
+    const std::size_t end = xml.find(close, start);
+    return end == std::string_view::npos
+               ? std::nullopt
+               : std::optional(std::string(xml.substr(start, end - start)));
+}
+
+std::string failed_response(const HttpResponse& response) {
+    // OAuth and Google APIs answer in JSON, AWS STS in XML. Only the error
+    // fields are quoted, never the rest of the body.
+    std::string detail;
+    if (auto code = json_string(response.body, "error")) {
+        detail = std::move(*code);
+        if (auto description = json_string(response.body, "error_description");
+            description && !description->empty())
+            detail += ": " + *description;
+    } else if (auto error = json_object(response.body, "error")) {
+        detail = json_string(*error, "message").value_or("");
+    } else if (auto message = json_string(response.body, "message")) {
+        detail = std::move(*message);
+    } else if (auto xml_code = xml_value(response.body, "Code")) {
+        detail = std::move(*xml_code);
+        if (auto xml_message = xml_value(response.body, "Message");
+            xml_message && !xml_message->empty())
+            detail += ": " + *xml_message;
+    }
+    detail = redact_urls(detail);
+    constexpr std::size_t limit = 300;
+    if (detail.size() > limit) {
+        std::size_t end = limit;
+        while (end > 0 && (static_cast<unsigned char>(detail[end]) & 0xC0) == 0x80)
+            --end;
+        detail.resize(end);
+        detail += "...";
+    }
+    std::ranges::replace_if(
+        detail, [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7F; }, ' ');
+    if (detail.empty())
+        return concat("HTTP ", response.status);
+    return concat("HTTP ", response.status, ": ", detail);
 }
 
 namespace {
@@ -207,8 +356,7 @@ bool has_hashed_certificates(const char* path) {
          entry.increment(error)) {
         const std::string name = entry->path().filename().string();
         if (name.size() != 10 || name[8] != '.' || name[9] != '0' ||
-            !std::all_of(name.begin(), name.begin() + 8,
-                         [](unsigned char c) { return std::isxdigit(c) != 0; }))
+            !std::all_of(name.begin(), name.begin() + 8, ascii_xdigit))
             continue;
         if (!entry->is_regular_file(error) || error) {
             error.clear();
@@ -383,61 +531,87 @@ credential_request(std::string_view method, const std::string& url, std::string_
 }
 
 std::expected<ProviderCredentials, RequestError>
-oauth_token(const std::string& url, const std::string& form,
+oauth_token(std::string_view source, const std::string& url, const std::string& form,
             const std::vector<Header>& extra_headers, const HttpRequestOptions& options) {
     std::vector<Header> headers = extra_headers;
     headers.emplace_back("Content-Type", "application/x-www-form-urlencoded");
     auto response = credential_request("POST", url, form, headers, 5, options);
-    if (!response)
-        return std::unexpected(response.error());
+    if (!response) {
+        return std::unexpected(
+            RequestError{response.error().status, concat(source, ": ", response.error().message)});
+    }
     if (response->status < 200 || response->status >= 300) {
         return std::unexpected(RequestError{
-            KARU_ERR_CREDENTIALS, concat("credential endpoint returned HTTP ", response->status)});
+            KARU_ERR_CREDENTIALS, concat(source, " returned ", failed_response(*response))});
     }
     auto token = json_string(response->body, "access_token");
     if (!token || token->empty())
         return std::unexpected(
-            RequestError{KARU_ERR_CREDENTIALS, "credential response has no access_token"});
-    const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
-    const std::int64_t lifetime = json_integer(response->body, "expires_in").value_or(3600);
+            RequestError{KARU_ERR_CREDENTIALS, concat(source, " response has no access_token")});
     ProviderCredentials result;
     result.bearer_token = std::move(*token);
-    result.expires_at = now + std::max<std::int64_t>(lifetime, 60);
+    result.expires_at = token_expiry(json_integer(response->body, "expires_in").value_or(3600));
     return result;
 }
 
-std::string date_utc(std::time_t now, const char* format) {
+std::int64_t token_expiry(std::int64_t lifetime) {
+    // The lifetime comes from the server, so a hostile value must neither
+    // overflow nor expire the token before its first use.
+    return static_cast<std::int64_t>(std::time(nullptr)) +
+           std::clamp<std::int64_t>(lifetime, 60, 86400);
+}
+
+namespace {
+
+std::tm utc_time(std::time_t now) {
     std::tm utc{};
 #ifdef _WIN32
     gmtime_s(&utc, &now);
 #else
     gmtime_r(&now, &utc);
 #endif
+    return utc;
+}
+
+} // namespace
+
+std::string date_utc(std::time_t now, const char* format) {
+    const std::tm utc = utc_time(now);
     std::array<char, 64> result{};
     std::strftime(result.data(), result.size(), format, &utc);
     return result.data();
 }
 
 std::string rfc7231_date(std::time_t now) {
-    return date_utc(now, "%a, %d %b %Y %H:%M:%S GMT");
+    // %a and %b follow LC_TIME. A host that called setlocale() would otherwise
+    // sign a localised date, which the server rejects.
+    static constexpr std::array<std::string_view, 7> days{"Sun", "Mon", "Tue", "Wed",
+                                                          "Thu", "Fri", "Sat"};
+    static constexpr std::array<std::string_view, 12> months{
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    const std::tm utc = utc_time(now);
+    std::array<char, 32> day{};
+    std::array<char, 32> time{};
+    std::strftime(day.data(), day.size(), "%d", &utc);
+    std::strftime(time.data(), time.size(), "%Y %H:%M:%S", &utc);
+    return concat(days[static_cast<std::size_t>(utc.tm_wday)], ", ", day.data(), " ",
+                  months[static_cast<std::size_t>(utc.tm_mon)], " ", time.data(), " GMT");
 }
 
-std::int64_t iso8601_epoch(std::string_view text) {
+std::optional<std::int64_t> iso8601_epoch(std::string_view text) {
     std::tm utc{};
     std::istringstream stream(std::string(text.substr(0, 19)));
+    stream.imbue(std::locale::classic());
     stream >> std::get_time(&utc, "%Y-%m-%dT%H:%M:%S");
     if (stream.fail())
-        return 0;
+        return std::nullopt;
     return static_cast<std::int64_t>(os::timegm(utc));
 }
 
-std::expected<IniFile, RequestError> read_ini(const std::string& path, std::string_view purpose) {
-    auto contents = read_text_file(path, purpose);
-    if (!contents)
-        return std::unexpected(contents.error());
+IniFile parse_ini(std::string_view contents) {
     IniFile result;
     std::string section;
-    std::istringstream lines(*contents);
+    std::istringstream lines{std::string(contents)};
     std::string line;
     while (std::getline(lines, line)) {
         line = trim(std::move(line));
@@ -453,6 +627,13 @@ std::expected<IniFile, RequestError> read_ini(const std::string& path, std::stri
         result[section][lower(trim(line.substr(0, separator)))] = trim(line.substr(separator + 1));
     }
     return result;
+}
+
+std::expected<IniFile, RequestError> read_ini(const std::string& path, std::string_view purpose) {
+    auto contents = read_text_file(path, purpose);
+    if (!contents)
+        return std::unexpected(contents.error());
+    return parse_ini(*contents);
 }
 
 std::string range_header(std::uint64_t first, std::uint64_t length) {

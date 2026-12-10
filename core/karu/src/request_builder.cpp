@@ -39,11 +39,25 @@ RequestBuilder::prepare(const Locator& locator, std::uint64_t first, std::uint64
     return materialize(locator, *credentials, first, length, region_hint, if_match);
 }
 
+bool RequestBuilder::needs_credentials(Backend backend) noexcept {
+    return backend == Backend::HuggingFace || backends::cloud_provider(backend) != nullptr;
+}
+
 std::expected<ResolvedCredentials, RequestError>
 RequestBuilder::resolve_credentials(const Locator& locator) {
     const Resolved& object = locator.resolved;
-    if (object.backend == Backend::Http || object.backend == Backend::HuggingFace)
+    if (object.backend == Backend::Http)
         return ResolvedCredentials{};
+    if (object.backend == Backend::HuggingFace) {
+        auto token = backends::hugging_face_token(config_, object.canonical_uri);
+        if (!token)
+            return std::unexpected(token.error());
+        if (token->empty())
+            return ResolvedCredentials{};
+        ProviderCredentials credentials;
+        credentials.bearer_token = std::move(*token);
+        return ResolvedCredentials{std::move(credentials)};
+    }
 
     const backends::CloudProvider* provider = backends::cloud_provider(object.backend);
     if (provider == nullptr)
@@ -67,12 +81,14 @@ RequestBuilder::resolve_credentials(const Locator& locator) {
     if (no_sign)
         return ResolvedCredentials{};
 
-    auto loaded = custom_provider ? credentials_.custom(config_, provider->credentials_kind,
-                                                        object.canonical_uri)
-                                  : credentials_.native(config_, *provider, object.canonical_uri);
+    std::uint64_t generation = 0;
+    auto loaded = custom_provider
+                      ? credentials_.custom(config_, provider->credentials_kind,
+                                            object.canonical_uri, &generation)
+                      : credentials_.native(config_, *provider, object.canonical_uri, &generation);
     if (!loaded)
         return std::unexpected(loaded.error());
-    return ResolvedCredentials{std::move(*loaded)};
+    return ResolvedCredentials{std::move(*loaded), generation};
 }
 
 std::expected<PreparedRequest, RequestError>
@@ -103,9 +119,11 @@ RequestBuilder::materialize_range(const Locator& locator, const ResolvedCredenti
                                   std::string_view if_match) {
     const Resolved& object = locator.resolved;
     if (object.backend == Backend::Http || object.backend == Backend::HuggingFace) {
+        const std::string_view token =
+            credentials.value ? std::string_view(credentials.value->bearer_token) : "";
         auto prepared = object.backend == Backend::Http
                             ? backends::prepare_http(config_, object, if_match)
-                            : backends::prepare_hugging_face(config_, object, if_match);
+                            : backends::prepare_hugging_face(config_, object, token, if_match);
         if (prepared) {
             prepared->range = std::move(range);
             apply_http_options(config_, *prepared);
@@ -135,6 +153,7 @@ RequestBuilder::materialize_range(const Locator& locator, const ResolvedCredenti
         return std::unexpected(headers.error());
     }
     prepared->range = std::move(range);
+    prepared->credential_generation = credentials.generation;
     apply_http_options(config_, *prepared);
     return prepared;
 }
@@ -159,12 +178,12 @@ void RequestBuilder::remember_region(const Locator& locator, std::string_view re
     regions_.insert_or_assign(std::move(key), std::string(region));
 }
 
-void RequestBuilder::invalidate_credentials(const Locator& locator) {
+void RequestBuilder::invalidate_credentials(const Locator& locator, std::uint64_t generation) {
     const backends::CloudProvider* provider = backends::cloud_provider(locator.resolved.backend);
     if (provider == nullptr)
         return;
     const bool custom = config_.provider(provider->credentials_kind) != nullptr;
-    credentials_.invalidate(config_, *provider, locator.resolved.canonical_uri, custom);
+    credentials_.invalidate(config_, *provider, locator.resolved.canonical_uri, custom, generation);
 }
 
 } // namespace karu

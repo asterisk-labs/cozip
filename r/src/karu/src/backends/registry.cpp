@@ -12,9 +12,12 @@ const CloudProvider* cloud_provider(Backend backend) noexcept {
         return &azure_provider();
     case Backend::Source:
         return &source_provider();
-    default:
-        return nullptr;
+    case Backend::File:
+    case Backend::Http:
+    case Backend::HuggingFace:
+        break;
     }
+    return nullptr;
 }
 
 } // namespace karu::backends

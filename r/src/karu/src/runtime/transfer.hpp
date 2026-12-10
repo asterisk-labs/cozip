@@ -9,6 +9,7 @@
 #include "deadline.hpp"
 
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <curl/curl.h>
@@ -49,19 +50,9 @@ struct HttpBuffers {
     std::array<char, CURL_ERROR_SIZE> error{};
 };
 
-struct Transfer {
-    BatchCore* batch = nullptr;
-    std::shared_ptr<const Locator> locator;
-    std::uint64_t offset = 0;
-    std::uint64_t length = 0;
-    std::vector<Part> parts;
-    std::string if_match;
-
-    bool scattered = false;
-    std::byte* sink = nullptr;
-    std::vector<std::byte> scratch;
-    std::size_t scatter_cursor = 0;
-
+// Request and response state that only HTTP transfers use. Local reads never
+// allocate it, so a batch of local ranges costs a fraction of the memory.
+struct HttpExchange {
     // Rebuilt for every attempt after the byte range is known. This keeps
     // renewable credentials and signatures out of the locator.
     std::string request_url;
@@ -80,7 +71,6 @@ struct Transfer {
     std::string response_etag;
     bool version_changed = false;
 
-    std::uint64_t received = 0;
     std::uint64_t skip = 0;
     std::int64_t body_length = -1;
     std::uint64_t consume = 0;
@@ -110,13 +100,34 @@ struct Transfer {
     std::size_t error_body_size = 0;
     std::uint64_t error_body_received = 0;
     std::unique_ptr<HttpBuffers> http_buffers;
+};
+
+struct Transfer {
+    BatchCore* batch = nullptr;
+    std::shared_ptr<const Locator> locator;
+    std::uint64_t offset = 0;
+    std::uint64_t length = 0;
+    std::vector<Part> parts;
+    std::string if_match;
+
+    bool scattered = false;
+    std::byte* sink = nullptr;
+    std::vector<std::byte> scratch;
+    std::size_t scatter_cursor = 0;
+    std::uint64_t received = 0;
+
+    // Set by the planner for every backend except local files.
+    std::unique_ptr<HttpExchange> exchange;
 
     Easy easy;
     Slist headers;
     // The host's addresses from HostResolver, for CURLOPT_RESOLVE.
     Slist resolve;
 
-    [[nodiscard]] const std::string& url() const noexcept { return request_url; }
+    [[nodiscard]] const std::string& url() const noexcept {
+        assert(exchange);
+        return exchange->request_url;
+    }
 };
 
 } // namespace karu

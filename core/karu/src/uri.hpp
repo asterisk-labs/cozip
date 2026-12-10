@@ -24,6 +24,16 @@ struct Resolved {
     std::uint64_t window_length = TO_END;
 };
 
+// URI schemes and the VSI prefixes that are their canonical spelling.
+struct SchemeAlias {
+    std::string_view scheme;
+    std::string_view vsi;
+};
+inline constexpr SchemeAlias SCHEME_ALIASES[] = {
+    {"s3://", "/vsis3/"},     {"gs://", "/vsigs/"}, {"az://", "/vsiaz/"},
+    {"abfs://", "/vsiadls/"}, {"hf://", "/vsihf/"}, {"source://", "/vsisource/"},
+};
+
 enum class ResolveErrorCode { Malformed, Unsupported };
 
 struct ResolveError {

@@ -1,6 +1,7 @@
 #include "aws_profile.hpp"
 
 #include "../process.hpp"
+#include "../text.hpp"
 
 #include <chrono>
 
@@ -27,9 +28,16 @@ run_credential_process(const std::string& command, std::string_view label, long 
                          std::string(label) + " credential_process returned more than 1 MiB"});
     }
     if (command_result->exit_code != 0) {
-        return std::unexpected(RequestError{
-            KARU_ERR_CREDENTIALS, std::string(label) + " credential_process exited with status " +
-                                      std::to_string(command_result->exit_code)});
+        std::string message = std::string(label) + " credential_process exited with status " +
+                              std::to_string(command_result->exit_code);
+        // stderr only: stdout may already hold part of a secret.
+        const std::string_view errors = trim_ascii(command_result->error_output);
+        if (const std::string_view line = trim_ascii(errors.substr(0, errors.find('\n')));
+            !line.empty()) {
+            message += ": ";
+            message += redact_urls(line);
+        }
+        return std::unexpected(RequestError{KARU_ERR_CREDENTIALS, std::move(message)});
     }
     return std::move(command_result->output);
 }
@@ -102,7 +110,7 @@ ProviderCredentials aws_json_credentials(std::string_view json) {
     result.session_token =
         json_string(json, "Token").value_or(json_string(json, "SessionToken").value_or(""));
     if (auto expiration = json_string(json, "Expiration"))
-        result.expires_at = iso8601_epoch(*expiration);
+        result.expires_at = iso8601_epoch(*expiration).value_or(0);
     return result;
 }
 
@@ -130,6 +138,13 @@ credentials_from_aws_profile(const AwsProfile& profile, std::string_view label,
             return std::unexpected(
                 RequestError{KARU_ERR_CREDENTIALS,
                              std::string(label) + " credential_process response is incomplete"});
+        }
+        // Without Expiration the credentials are long-term. A malformed one
+        // must not read as "never expires".
+        if (result.expires_at == 0 && json_string(*output, "Expiration")) {
+            return std::unexpected(RequestError{
+                KARU_ERR_CREDENTIALS,
+                std::string(label) + " credential_process Expiration is not an ISO 8601 time"});
         }
         result.region = profile.value("region");
         return result;

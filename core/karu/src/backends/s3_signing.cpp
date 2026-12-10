@@ -1,5 +1,6 @@
 #include "s3_signing.hpp"
 
+#include "../text.hpp"
 #include "../uri.hpp"
 #include "credentials.hpp"
 #include "crypto.hpp"
@@ -7,7 +8,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <openssl/crypto.h>
 #include <ranges>
 #include <span>
@@ -15,8 +15,15 @@
 namespace karu::backends {
 namespace {
 
-std::string virtual_host_url(const UrlParts& endpoint, std::string_view bucket,
-                             std::string_view key) {
+std::expected<std::string, RequestError>
+virtual_host_url(const UrlParts& endpoint, std::string_view bucket, std::string_view key) {
+    // Any other character could end the host and send the signed request elsewhere.
+    if (!virtual_host_bucket(bucket)) {
+        return std::unexpected(
+            RequestError{KARU_ERR_CONFIG, concat("bucket '", bucket,
+                                                 "' is not a valid host name; set "
+                                                 "AWS_VIRTUAL_HOSTING=NO")});
+    }
     return endpoint.scheme + "://" + std::string(bucket) + "." + endpoint.authority +
            (endpoint.path == "/" ? "/" : without_trailing_slash(endpoint.path) + "/") +
            encode_path(key);
@@ -95,9 +102,24 @@ signing_key(std::string_view secret, std::string_view date, std::string_view reg
 } // namespace
 
 bool valid_aws_region(std::string_view region) noexcept {
-    return !region.empty() && std::ranges::all_of(region, [](unsigned char character) {
-        return std::isalnum(character) != 0 || character == '-';
+    return !region.empty() && std::ranges::all_of(region, [](char character) {
+        return ascii_alnum(character) || character == '-';
     });
+}
+
+bool virtual_host_bucket(std::string_view bucket) noexcept {
+    if (bucket.size() < 3 || bucket.size() > 63)
+        return false;
+    char previous = '.';
+    for (const char character : bucket) {
+        const bool separator = character == '.' || character == '-';
+        if (!separator && !ascii_digit(character) && (character < 'a' || character > 'z'))
+            return false;
+        if ((separator && previous == '.') || (character == '.' && previous == '-'))
+            return false;
+        previous = character;
+    }
+    return previous != '.' && previous != '-';
 }
 
 std::expected<PreparedRequest, RequestError>
@@ -110,9 +132,15 @@ prepare_s3_get(const S3GetRequest& target, const ProviderCredentials* credential
         return std::unexpected(RequestError{KARU_ERR_CONFIG, std::string(target.endpoint_option) +
                                                                  " cannot contain a query"});
 
-    std::string url = target.virtual_hosting
-                          ? virtual_host_url(*endpoint, target.bucket, target.key)
-                          : append_object(target.endpoint, target.bucket, target.key);
+    std::string url;
+    if (target.virtual_hosting) {
+        auto virtual_url = virtual_host_url(*endpoint, target.bucket, target.key);
+        if (!virtual_url)
+            return std::unexpected(virtual_url.error());
+        url = std::move(*virtual_url);
+    } else {
+        url = append_object(target.endpoint, target.bucket, target.key);
+    }
     if (credentials == nullptr) {
         PreparedRequest request{std::move(url), {}};
         if (!if_match.empty())

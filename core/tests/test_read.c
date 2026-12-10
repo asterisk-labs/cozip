@@ -539,6 +539,8 @@ static void test_location_base(void) {
         {"relative/a.zip", "relative/a.zip"},
         {"file:///data/a.zip", "/data/a.zip"},
         {"file://localhost/data/a.zip", "/data/a.zip"},
+        {"file:///my%20data/a%231.zip", "/my data/a#1.zip"},
+        {"file:///data/100%.zip", "/data/100%.zip"},
         {"https://example.org/a.zip", "/vsicurl/https://example.org/a.zip"},
         {"http://127.0.0.1:8000/a.zip?x=1", "/vsicurl/http://127.0.0.1:8000/a.zip?x=1"},
         {"s3://bucket/key/a.zip", "/vsis3/bucket/key/a.zip"},

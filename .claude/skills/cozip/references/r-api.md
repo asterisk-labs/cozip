@@ -26,7 +26,7 @@ install.packages("cozip", repos = "https://asterisk-labs.r-universe.dev")
   geoarrow for GeoParquet.
 - r-universe builds the package from the `r/` directory of the `main` branch on every
   push, with binaries for Linux, macOS and Windows. A source install compiles libcozip,
-  the reader, libzip 1.11.4, zlib 1.3.1 and karu 0.5.1 from `r/src/`. It needs GNU make,
+  the reader, libzip 1.11.4, zlib 1.3.1 and karu 0.6.2 from `r/src/`. It needs GNU make,
   a C++23 compiler (`CXX_STD = CXX23`), pkg-config, libcurl 7.83 or newer and OpenSSL 3
   (`libcurl4-openssl-dev` and `libssl-dev` on Debian and Ubuntu; Rtools ships them on
   Windows, which also links `-ladvapi32` and `-lws2_32`).

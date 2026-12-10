@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -44,16 +43,8 @@ bool proxy_environment_present() {
     return false;
 }
 
-std::string lowercase(std::string_view text) {
-    std::string result(text);
-    std::ranges::transform(result, result.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return result;
-}
-
 bool is_decimal(std::string_view text) {
-    return !text.empty() &&
-           std::ranges::all_of(text, [](unsigned char c) { return std::isdigit(c) != 0; });
+    return !text.empty() && std::ranges::all_of(text, ascii_digit);
 }
 
 #ifdef KARU_SYSTEM_LOOKUP
@@ -137,7 +128,7 @@ std::optional<std::pair<std::string, std::string>> resolvable_host(std::string_v
     const std::size_t separator = url.find("://");
     if (separator == std::string_view::npos)
         return std::nullopt;
-    const std::string scheme = lowercase(url.substr(0, separator));
+    const std::string scheme = ascii_lower(url.substr(0, separator));
     if (scheme != "http" && scheme != "https")
         return std::nullopt;
     std::string_view authority = url.substr(separator + 3);
@@ -158,9 +149,9 @@ std::optional<std::pair<std::string, std::string>> resolvable_host(std::string_v
     if (host.empty() || !is_decimal(port))
         return std::nullopt;
     // Neither does an IPv4 literal.
-    if (std::ranges::all_of(host, [](unsigned char c) { return std::isdigit(c) != 0 || c == '.'; }))
+    if (std::ranges::all_of(host, [](char c) { return ascii_digit(c) || c == '.'; }))
         return std::nullopt;
-    return std::pair{lowercase(host), std::string(port)};
+    return std::pair{ascii_lower(host), std::string(port)};
 }
 
 HostResolver::HostResolver(std::function<void()> wake, Lookup lookup, Now now)

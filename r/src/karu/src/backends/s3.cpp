@@ -1,3 +1,4 @@
+#include "../text.hpp"
 #include "contract.hpp"
 #include "s3_credentials.hpp"
 #include "s3_signing.hpp"
@@ -55,24 +56,23 @@ std::expected<PreparedRequest, RequestError> prepare_aws(const RequestContext& r
     ProviderCredentials configured;
     const ProviderCredentials* credentials = nullptr;
     if (!no_sign) {
-        if (request.credentials != nullptr) {
-            configured = *request.credentials;
-        } else {
+        credentials = request.credentials;
+        if (credentials == nullptr) {
             configured.access_key_id = request.config.option(path, "AWS_ACCESS_KEY_ID");
             configured.secret_access_key = request.config.option(path, "AWS_SECRET_ACCESS_KEY");
             configured.session_token = request.config.option(path, "AWS_SESSION_TOKEN");
+            credentials = &configured;
         }
-        if (configured.access_key_id.empty() || configured.secret_access_key.empty()) {
-            return std::unexpected(RequestError{
-                KARU_ERR_CREDENTIALS, path + ": no AWS credentials; set AWS_ACCESS_KEY_ID and "
-                                             "AWS_SECRET_ACCESS_KEY, install a custom provider, "
-                                             "or set AWS_NO_SIGN_REQUEST=YES for a public object"});
+        if (credentials->access_key_id.empty() || credentials->secret_access_key.empty()) {
+            return std::unexpected(
+                RequestError{KARU_ERR_CREDENTIALS,
+                             concat(path, ": no AWS credentials; ", AWS_CREDENTIALS_REMEDY)});
         }
-        credentials = &configured;
     }
 
-    const bool virtual_hosting_default =
-        default_endpoint && request.object.container.find('.') == std::string::npos;
+    const bool virtual_hosting_default = default_endpoint &&
+                                         request.object.container.find('.') == std::string::npos &&
+                                         virtual_host_bucket(request.object.container);
     const bool virtual_hosting = option_is_true(
         request.config.option(path, "AWS_VIRTUAL_HOSTING", virtual_hosting_default ? "YES" : "NO"));
     const std::string request_payer = request.config.option(path, "AWS_REQUEST_PAYER");

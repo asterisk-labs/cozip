@@ -4,6 +4,7 @@
 #include "transport.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <ctime>
 #include <random>
 #include <string>
@@ -15,6 +16,14 @@ namespace karu::transport::detail {
 [[nodiscard]] karu_status status_for_http(long status) noexcept;
 [[nodiscard]] bool transient(CURLcode code, long status) noexcept;
 [[nodiscard]] std::string s3_region(std::string_view body);
+// "bytes first-last/total" or "bytes first-last/*".
+[[nodiscard]] bool parse_content_range(std::string_view value, std::uint64_t& first,
+                                       std::uint64_t& last, std::uint64_t& total,
+                                       bool& have_total) noexcept;
+// "bytes */total" from a 416 response.
+[[nodiscard]] bool parse_unsatisfied_content_range(std::string_view value,
+                                                   std::uint64_t& total) noexcept;
+[[nodiscard]] bool is_strong_etag(std::string_view value) noexcept;
 [[nodiscard]] bool credentials_expired(Backend backend, long status,
                                        std::string_view body) noexcept;
 [[nodiscard]] bool credentials_expired(const Transfer& transfer) noexcept;

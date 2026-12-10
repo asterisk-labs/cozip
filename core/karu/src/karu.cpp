@@ -16,8 +16,10 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #ifndef KARU_VERSION_STRING
@@ -30,13 +32,21 @@ karu_status exception_status(std::string_view call) noexcept {
     try {
         throw;
     } catch (const std::bad_alloc&) {
-        karu::set_error(karu::concat(call, ": out of memory"));
+        karu::set_error(call, "out of memory");
         return KARU_ERR_NOMEM;
+    } catch (const std::system_error& error) {
+        // Thread creation reports EAGAIN when the process runs out of threads.
+        karu::set_error(call, error.what());
+        return error.code() == std::errc::resource_unavailable_try_again ? KARU_ERR_NOMEM
+                                                                         : KARU_ERR_IO;
+    } catch (const std::runtime_error& error) {
+        karu::set_error(call, error.what());
+        return KARU_ERR_IO;
     } catch (const std::exception& error) {
-        karu::set_error(karu::concat(call, ": ", error.what()));
+        karu::set_error(call, error.what());
         return KARU_ERR_INVALID;
     } catch (...) {
-        karu::set_error(karu::concat(call, ": unknown C++ exception"));
+        karu::set_error(call, "unknown C++ exception");
         return KARU_ERR_INVALID;
     }
 }
@@ -307,7 +317,7 @@ const char* karu_status_string(karu_status status) {
     case KARU_ERR_URI:
         return "malformed URI";
     case KARU_ERR_UNSUPPORTED:
-        return "unsupported virtual filesystem";
+        return "unsupported operation";
     case KARU_ERR_INVALID:
         return "invalid argument";
     case KARU_ERR_NOMEM:
@@ -738,8 +748,14 @@ void karu_batch_free(karu_batch* batch) {
     }
     std::unique_ptr<karu::BatchCore> owned(batch);
     const auto engine = owned->owner;
-    if (engine)
+    if (!engine)
+        return;
+    try {
         engine->cancel(*owned);
+    } catch (...) {
+        // Workers may still hold the batch; leaking it is safer than freeing it under them.
+        static_cast<void>(owned.release());
+    }
 }
 
 karu_status karu_client_fetch(karu_client* client, const karu_req* requests, size_t count) {

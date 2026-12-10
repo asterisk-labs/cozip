@@ -54,14 +54,13 @@ prepare_gcs(const ConfigSnapshot& config, const Resolved& object, const Provider
     if (option_is_true(config.option(path, "GCS_NO_SIGN_REQUEST", "NO")))
         return PreparedRequest{std::move(url), std::move(headers)};
 
-    ProviderCredentials credentials;
-    if (custom != nullptr) {
-        credentials = *custom;
-    } else {
-        credentials.access_key_id = config.option(path, "GCS_HMAC_ACCESS_KEY_ID");
-        credentials.secret_access_key = config.option(path, "GCS_HMAC_SECRET_ACCESS_KEY");
-        credentials.bearer_token = config.option(path, "GCS_ACCESS_TOKEN");
+    ProviderCredentials configured;
+    if (custom == nullptr) {
+        configured.access_key_id = config.option(path, "GCS_HMAC_ACCESS_KEY_ID");
+        configured.secret_access_key = config.option(path, "GCS_HMAC_SECRET_ACCESS_KEY");
+        configured.bearer_token = config.option(path, "GCS_ACCESS_TOKEN");
     }
+    const ProviderCredentials& credentials = custom != nullptr ? *custom : configured;
     if (!credentials.bearer_token.empty()) {
         headers.emplace_back("Authorization", "Bearer " + credentials.bearer_token);
         PreparedRequest request{std::move(url), std::move(headers)};

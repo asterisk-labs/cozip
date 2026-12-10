@@ -120,7 +120,7 @@ gcs_service_account_values(std::string_view email, std::string_view private_key,
     if (!signature)
         return std::unexpected(signature.error());
     return oauth_token(
-        std::string(token_uri),
+        "GCS service account token request", std::string(token_uri),
         "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=" +
             form_encode(unsigned_assertion + "." + *signature),
         {}, options);
@@ -156,7 +156,7 @@ gcs_authorized_user(std::string_view json, const ConfigSnapshot& config, std::st
             RequestError{KARU_ERR_CREDENTIALS, "GCS authorized_user credentials are incomplete"});
     }
     return oauth_token(
-        token_uri,
+        "GCS authorized_user token request", token_uri,
         "client_id=" + form_encode(client_id) + "&client_secret=" + form_encode(client_secret) +
             "&refresh_token=" + form_encode(refresh_token) + "&grant_type=refresh_token",
         {}, config.http_options(path));
@@ -169,13 +169,25 @@ gcs_external_account(std::string_view json, const ConfigSnapshot& config, std::s
     const auto subject_type = json_string(json, "subject_token_type");
     const std::string token_url =
         json_string(json, "token_url").value_or("https://sts.googleapis.com/v1/token");
-    const auto subject_file = json_string(json, "file");
-    const auto subject_url = json_string(json, "url");
+    const std::string_view source = json_object(json, "credential_source").value_or("{}");
+    const auto subject_file = json_string(source, "file");
+    const auto subject_url = json_string(source, "url");
     const std::string scope =
         config.option(path, "GCS_SCOPE", "https://www.googleapis.com/auth/devstorage.read_only");
     if (!audience || !subject_type || (!subject_file && !subject_url)) {
         return std::unexpected(RequestError{
             KARU_ERR_CREDENTIALS, "GCS external_account credential_source is incomplete"});
+    }
+    std::vector<Header> subject_headers;
+    if (const auto headers = json_object(source, "headers")) {
+        auto parsed = json_string_members(*headers);
+        if (!parsed) {
+            return std::unexpected(
+                RequestError{KARU_ERR_CREDENTIALS,
+                             "GCS external_account credential_source.headers must map header "
+                             "names to strings"});
+        }
+        subject_headers = std::move(*parsed);
     }
     std::string subject;
     if (subject_file) {
@@ -185,16 +197,18 @@ gcs_external_account(std::string_view json, const ConfigSnapshot& config, std::s
             return std::unexpected(loaded.error());
         subject = trim(*loaded);
     } else {
-        auto loaded = credential_request("GET", *subject_url, {}, {}, 5, http);
+        auto loaded = credential_request("GET", *subject_url, {}, subject_headers, 5, http);
         if (!loaded)
             return std::unexpected(loaded.error());
         if (loaded->status < 200 || loaded->status >= 300) {
-            return std::unexpected(
-                RequestError{KARU_ERR_CREDENTIALS, "GCS external account subject endpoint failed"});
+            return std::unexpected(RequestError{KARU_ERR_CREDENTIALS,
+                                                "GCS external account subject endpoint returned " +
+                                                    failed_response(*loaded)});
         }
         subject = trim(loaded->body);
     }
-    if (const auto field = json_string(json, "subject_token_field_name");
+    if (const auto field =
+            json_string(json_object(source, "format").value_or("{}"), "subject_token_field_name");
         field && !field->empty()) {
         auto extracted = json_string(subject, *field);
         if (!extracted || extracted->empty()) {
@@ -205,7 +219,7 @@ gcs_external_account(std::string_view json, const ConfigSnapshot& config, std::s
         subject = std::move(*extracted);
     }
     auto exchanged = oauth_token(
-        token_url,
+        "GCS external account token exchange", token_url,
         "audience=" + form_encode(*audience) +
             "&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange" +
             "&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token" +
@@ -228,10 +242,18 @@ gcs_external_account(std::string_view json, const ConfigSnapshot& config, std::s
         return std::unexpected(response.error());
     if (response->status < 200 || response->status >= 300)
         return std::unexpected(
-            RequestError{KARU_ERR_CREDENTIALS, "GCS service account impersonation failed"});
+            RequestError{KARU_ERR_CREDENTIALS, "GCS service account impersonation returned " +
+                                                   failed_response(*response)});
     ProviderCredentials result;
     result.bearer_token = json_string(response->body, "accessToken").value_or("");
-    result.expires_at = iso8601_epoch(json_string(response->body, "expireTime").value_or(""));
+    if (const auto expire_time = json_string(response->body, "expireTime")) {
+        const auto parsed = iso8601_epoch(*expire_time);
+        if (!parsed) {
+            return std::unexpected(RequestError{
+                KARU_ERR_CREDENTIALS, "GCS impersonation expireTime is not an ISO 8601 time"});
+        }
+        result.expires_at = *parsed;
+    }
     if (result.bearer_token.empty() || result.expires_at <= std::time(nullptr))
         return std::unexpected(
             RequestError{KARU_ERR_CREDENTIALS, "GCS impersonation response has no token"});
@@ -344,8 +366,8 @@ std::expected<ProviderCredentials, RequestError> load_gcs_credentials(const Conf
         if (response && response->status >= 200 && response->status < 300) {
             ProviderCredentials result;
             result.bearer_token = json_string(response->body, "access_token").value_or("");
-            result.expires_at = static_cast<std::int64_t>(std::time(nullptr)) +
-                                json_integer(response->body, "expires_in").value_or(3600);
+            result.expires_at =
+                token_expiry(json_integer(response->body, "expires_in").value_or(3600));
             if (!result.bearer_token.empty())
                 return result;
             if (config.has_option(path, "GCS_METADATA_ENDPOINT")) {

@@ -22,7 +22,7 @@ Examples and messages were captured from that build with pyarrow 24, pandas 3 an
 pip install cozip
 ```
 
-- Python 3.10 or newer. Dependencies: `cffi>=1.16`, `pyarrow>=14`, `duckdb>=1.5.2`,
+- Python 3.11 or newer. Dependencies: `cffi>=1.16`, `pyarrow>=14`, `duckdb>=1.5.2`,
   `pandas>=2.0`.
 - Wheels are tagged `py3-none` (cffi loads the library with `dlopen`, no CPython ABI) for
   manylinux 2.28 x86-64 and aarch64, macOS 11 arm64 and x86-64 (one wheel each) and
