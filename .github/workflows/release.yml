@@ -128,7 +128,7 @@ jobs:
           arch: x64
 
       # CMake and Ninja for every runner, including manylinux.
-      - uses: lukka/get-cmake@v4.5.1
+      - uses: lukka/get-cmake@v4.5.2
 
       - uses: lukka/run-vcpkg@v11
         with:
